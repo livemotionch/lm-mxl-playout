@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.0.0 (lm-mxl-playout, unreleased)
+## 2.0.0 (2026-11-30)
 
 The Livemotion fork of mxl-test-player 1.3.3 as a media playout. See README "Playout".
 

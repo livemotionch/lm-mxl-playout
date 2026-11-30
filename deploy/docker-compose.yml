@@ -16,7 +16,7 @@ services:
       - "3211:3211"
 
   player:
-    image: ghcr.io/livemotionch/lm-mxl-playout:nightly-dev
+    image: ghcr.io/livemotionch/lm-mxl-playout:2.0.0
     build:
       context: ..
       dockerfile: docker/Dockerfile
