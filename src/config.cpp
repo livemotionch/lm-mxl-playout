@@ -1,6 +1,7 @@
 #include "config.hpp"
 
 #include "audiomap.hpp"
+#include "hwdecode.hpp"
 #include "util.hpp"
 
 #include <nlohmann/json.hpp>
@@ -183,6 +184,8 @@ void validate(Config& c) {
     if (c.ram_budget_mb < 64) throw ConfigError("PLAYER_RAM_BUDGET_MB too small");
     if (c.preroll_frames < 1 || c.preroll_frames > 250) throw ConfigError("PLAYER_PREROLL_FRAMES out of range");
     if (c.decode_threads < 1 || c.decode_threads > 64) throw ConfigError("PLAYER_DECODE_THREADS must be 1..64");
+    if (const auto hw = parse_hw_decode(c.hw_decode)) c.hw_decode = hw_decode_name(*hw);
+    else throw ConfigError("PLAYER_HW_DECODE must be auto, cuda or off");
     if (!(c.loudness_target_lufs >= -60 && c.loudness_target_lufs <= 0)) throw ConfigError("PLAYER_LOUDNESS_TARGET must be -60..0 LUFS");
     if (parse_channel_list(c.loudness_channels).empty()) throw ConfigError("PLAYER_LOUDNESS_CHANNELS must list output channels, as 1-2");
     if (c.web_port < 1 || c.web_port > 65535) throw ConfigError("WEB_PORT out of range");
@@ -436,6 +439,7 @@ Config load_config(const std::string& file_path, const char* const* envp) {
     c.ram_budget_mb = pick_int("PLAYER_RAM_BUDGET_MB", "ram_budget_mb", 4096);
     c.preroll_frames = pick_int("PLAYER_PREROLL_FRAMES", "preroll_frames", 25);
     c.decode_threads = pick_int("PLAYER_DECODE_THREADS", "decode_threads", 4);
+    c.hw_decode = pick_str("PLAYER_HW_DECODE", "hw_decode", "auto");
     c.loudness_target_lufs = pick_dbl("PLAYER_LOUDNESS_TARGET", "loudness_target_lufs", -23);
     c.loudness_channels = pick_str("PLAYER_LOUDNESS_CHANNELS", "loudness_channels", "1-2");
     {
@@ -547,6 +551,7 @@ Config load_config(const std::string& file_path, const char* const* envp) {
         {"PLAYER_RAM_BUDGET_MB", std::to_string(c.ram_budget_mb)},
         {"PLAYER_PREROLL_FRAMES", std::to_string(c.preroll_frames)},
         {"PLAYER_DECODE_THREADS", std::to_string(c.decode_threads)},
+        {"PLAYER_HW_DECODE", c.hw_decode},
         {"PLAYER_LOUDNESS_TARGET", num(c.loudness_target_lufs)},
         {"PLAYER_LOUDNESS_CHANNELS", c.loudness_channels},
         {"PLAYER_CUE_MODE", cue_mode_name(c.cue_mode)},

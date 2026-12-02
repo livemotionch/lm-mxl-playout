@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased (2.2.0)
+
+### GPU decoding
+
+- **Clips that play as uploaded decode on an NVIDIA GPU (NVDEC).** `PLAYER_HW_DECODE` (`auto` by default, `cuda`, `off`): with a usable GPU (`--gpus all`) and a stream NVDEC decodes (H.264 4:2:0 8-bit, HEVC and VP9 up to 12-bit, AV1, MPEG-2/4, VC-1), FFmpeg's CUDA hwaccel decodes it, the frame is copied to system memory and conformed as before. Else, and after any GPU failure at open or mid-clip, the clip decodes on the CPU without a gap in playback; `auto` logs one `INFO` line, `cuda` a `WARN`.
+- Output status `decoder` (`nvdec`, `cpu`, `none`), `GET /api/v1/info` `hw_decode`, `hw_decode_gpu_opens`, `hw_decode_fallbacks`; metrics `decoder_info`, `hw_decode_gpu_opens_total`, `hw_decode_fallbacks_total`.
+- The image sets `NVIDIA_DRIVER_CAPABILITIES=compute,video,utility`. Ubuntu 24.04's FFmpeg 6.1 has the CUDA hwaccel (it loads libcuda and libnvcuvid at run time), so nothing else changed in the image.
+- Lab tool `player_decode_bench`: CPU time of a clip decoded as it plays, per mode.
+
 ## 2.1.0 (2026-12-02)
 
 ### Audio map

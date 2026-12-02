@@ -89,6 +89,8 @@ public:
     void ensure_format(const std::string& id, const VideoFormat& format);
     // Threads a direct video decodes with (PLAYER_DECODE_THREADS).
     int decode_threads() const { return cfg_.decode_threads; }
+    // How a direct video decodes: auto, cuda or off (PLAYER_HW_DECODE).
+    const std::string& hw_decode() const { return cfg_.hw_decode; }
 
     std::vector<ConvertJob> jobs() const;
     std::string item_dir(const std::string& id) const;

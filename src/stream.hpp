@@ -53,6 +53,8 @@ public:
     const std::shared_ptr<const void>& owner() const { return owner_; }  // writer thread only
     const Frame& shown() const { return shown_; }  // writer thread only
     int ahead() const { return ahead_.load(); }
+    // What decodes the stream: "nvdec", "cpu" (also a mezzanine), "none" (nothing open).
+    const char* decoder() const;
 
 private:
     void bind(const std::shared_ptr<const void>& owner, const std::string& mezz, std::int64_t lo, std::int64_t hi, bool wrap);
@@ -64,6 +66,7 @@ private:
     std::thread thread_;
     std::atomic<bool> stop_{false};
     std::atomic<int> ahead_{0};
+    std::atomic<int> decoder_{0};  // 0 none, 1 cpu, 2 nvdec
 
     std::mutex mu_;
     std::condition_variable cv_;

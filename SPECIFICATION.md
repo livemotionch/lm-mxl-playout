@@ -283,6 +283,22 @@ is kept (configurable retention) so changing the platform format later is possib
   once into raw v210 + float32 in memory when the item is loaded on an output;
   playback is then a memory copy per grain. This guarantees gapless loops for
   stingers, idents and short clips.
+- **GPU decoding** (2.2.0) of a clip that plays as uploaded (decoded while it plays):
+  `PLAYER_HW_DECODE=auto` (default) decodes the video on an NVIDIA GPU with NVDEC
+  (FFmpeg's CUDA hwaccel: one CUDA device context per process, the decoder's
+  `get_format` takes `cuda` frames, each copied to system memory as NV12/P010/... and
+  conformed by the same filters as a CPU-decoded frame) when the device opens and the
+  stream is one NVDEC decodes (H.264 4:2:0 8-bit up to 4096×4096; HEVC 4:2:0/4:4:4 up
+  to 12-bit, VP9 4:2:0 up to 12-bit, AV1 4:2:0 up to 10-bit, up to 8192×8192;
+  MPEG-1/2/4, VC-1, VP8 8-bit 4:2:0); else the CPU, with one `INFO` line. `cuda`
+  does the same and logs a `WARN` when it falls back; `off` decodes on the CPU only.
+  A GPU that fails at open or mid-clip (a decode or download error, or NVDEC refusing
+  the stream) never fails playback: the clip's decoder is reopened on the CPU and the
+  frame decoded again from the key frame before it (`hw_decode_fallbacks_total`).
+  Output status `decoder` (and metric `decoder_info`) says `nvdec`, `cpu` or `none`
+  (from RAM, a still, nothing). ProRes mezzanines, stills and animations decode on the
+  CPU. The container needs the GPU (`--gpus all`) and
+  `NVIDIA_DRIVER_CAPABILITIES=compute,video,utility` (set in the image).
 - Storage layout under `PLAYER_LIBRARY_DIR` (default `/data/library`): one
   directory per item with `original.*`, `mezz-<format>.mov` or `frame-<format>.v210`,
   `thumb.jpg`, `item.json`, and `index.json` (all items, in library order).
@@ -507,6 +523,8 @@ Configuration (env > file > default; invalid exits 78):
 | `PLAYER_CONVERT_THREADS` | 2 (1.3.2; ffmpeg runs at nice 10) |
 | `PLAYER_RAM_CLIP_MAX_S` / `PLAYER_RAM_BUDGET_MB` | 20 / 4096 |
 | `PLAYER_PREROLL_FRAMES` | 25 |
+| `PLAYER_DECODE_THREADS` | 4 (decoder and filter threads of a clip that plays as uploaded) |
+| `PLAYER_HW_DECODE` | `auto` (2.2.0; `auto`, `cuda` or `off`, §6.3) |
 | `CONFIG_DIR` | `/config` (state, presets and playlists live here) |
 | `PLAYER_CONFIG` | `<CONFIG_DIR>/player.json` (alias; `--config` wins) |
 | `PLAYER_STATE` | `<CONFIG_DIR>/state.json` (alias of the state file path) |
@@ -535,7 +553,9 @@ Operator state is only under `CONFIG_DIR`. Nothing secret is logged or exported.
 Metrics (prefix `mxl_test_player_`): `output_state`, `grains_written_total`,
 `underruns_total`, `loops_total`, `source_info` (info gauge), `decode_ahead_frames`,
 `stream_missed_total` (1.3.3, grains of a streamed video whose frame was not decoded in time),
-`ram_clip_bytes`, `ram_budget_used_bytes` (1.3.0, the process-wide budget), `conversion_jobs` (by state), `conversion_duration_seconds`
+`ram_clip_bytes`, `ram_budget_used_bytes` (1.3.0, the process-wide budget), `decoder_info` (2.2.0, info
+gauge per output: `decoder` = `nvdec`, `cpu` or `none`), `hw_decode_gpu_opens_total` and
+`hw_decode_fallbacks_total` (2.2.0, clips opened on the GPU, and GPU decodes that went on on the CPU), `conversion_jobs` (by state), `conversion_duration_seconds`
 (histogram), `library_items`, `library_bytes`, `upload_bytes_total`.
 Grafana dashboard in `deploy/grafana/`.
 

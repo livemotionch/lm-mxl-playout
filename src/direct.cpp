@@ -1,6 +1,8 @@
 #include "direct.hpp"
 
 #include "decode.hpp"
+#include "hwdecode.hpp"
+#include "util.hpp"
 #include "v210.hpp"
 
 #include <nlohmann/json.hpp>
@@ -11,7 +13,9 @@ extern "C" {
 #include <libavfilter/buffersink.h>
 #include <libavfilter/buffersrc.h>
 #include <libavformat/avformat.h>
+#include <libavutil/hwcontext.h>
 #include <libavutil/opt.h>
+#include <libavutil/pixdesc.h>
 #include <libswresample/swresample.h>
 }
 
@@ -28,7 +32,7 @@ constexpr const char* kPrefix = "direct:";
 }
 
 std::string DirectSpec::key() const {
-    return kPrefix + nlohmann::json{{"path", path}, {"fit", fit}, {"scan", scan}, {"color_space", color_space}, {"threads", threads}}.dump();
+    return kPrefix + nlohmann::json{{"path", path}, {"fit", fit}, {"scan", scan}, {"color_space", color_space}, {"threads", threads}, {"hw", hw}}.dump();
 }
 
 bool DirectSpec::parse(const std::string& key, DirectSpec& out) {
@@ -40,6 +44,7 @@ bool DirectSpec::parse(const std::string& key, DirectSpec& out) {
         out.scan = j.value("scan", "progressive");
         out.color_space = j.value("color_space", "");
         out.threads = std::clamp(j.value("threads", 4), 1, 64);
+        out.hw = j.value("hw", "auto");
         return !out.path.empty();
     } catch (...) {
         return false;
@@ -110,8 +115,18 @@ struct DirectReader::Impl {
     std::vector<float> audio;       // decoded audio, interleaved, from sample audio_pos on
     std::int64_t audio_pos = -1;
 
+    // GPU decoding (NVDEC): the decoder has the CUDA device and gives CUDA frames, copied to
+    // `sw` (NV12, P010, ...) before the graph. `gpu_broken`: it failed; the read goes on on the CPU.
+    bool on_gpu = false;
+    bool gpu_broken = false;
+    std::string gpu_error;
+    int gpu_fault_after = -1;  // hw_decode_fault_after() at open (lab and tests)
+    std::int64_t gpu_frames = 0;
+    AVFrame* sw = nullptr;
+
     ~Impl() {
         for (auto* p : pending) av_packet_free(&p);
+        if (sw) av_frame_free(&sw);
         if (last) av_frame_free(&last);
         if (graph) avfilter_graph_free(&graph);
         if (swr) swr_free(&swr);
@@ -184,16 +199,125 @@ struct DirectReader::Impl {
         return true;
     }
 
+    // A GPU failure: the rest of the clip decodes on the CPU (the caller reopens and seeks).
+    void gpu_failed(const std::string& why) {
+        if (!on_gpu || gpu_broken) return;
+        gpu_broken = true;
+        gpu_error = why;
+    }
+
     bool decode_video(AVPacket* p, std::string& error) {
-        if (avcodec_send_packet(vdec, p) < 0 && p) return true;  // a damaged packet is skipped
+        const int sent = avcodec_send_packet(vdec, p);
+        if (sent < 0) {
+            if (on_gpu && hw_error_needs_fallback(sent)) gpu_failed("send packet: " + av_error(sent));
+            if (p) return true;  // a damaged packet is skipped
+        }
         AVFrame* f = av_frame_alloc();
         bool ok = true;
-        while (ok && avcodec_receive_frame(vdec, f) == 0) {
-            ok = push_video(f, error);
+        int r = 0;
+        while (ok && !gpu_broken && (r = avcodec_receive_frame(vdec, f)) == 0) {
+            if (on_gpu) {
+                if (f->format != AV_PIX_FMT_CUDA) {
+                    // FFmpeg could not start NVDEC for the stream (its hwaccel init failed) and
+                    // decodes it in software, on one thread: reopened on the CPU instead.
+                    gpu_failed("NVDEC did not start for the stream");
+                } else if (gpu_fault_after >= 0 && gpu_frames++ >= gpu_fault_after) {
+                    gpu_failed("injected fault after " + std::to_string(gpu_fault_after) + " frames");
+                } else {
+                    if (!sw) sw = av_frame_alloc();
+                    av_frame_unref(sw);
+                    const int t = av_hwframe_transfer_data(sw, f, 0);
+                    if (t < 0 || av_frame_copy_props(sw, f) < 0) gpu_failed("frame download: " + av_error(t));
+                    else ok = push_video(sw, error);
+                    av_frame_unref(sw);
+                }
+            } else {
+                ok = push_video(f, error);
+            }
             av_frame_unref(f);
         }
+        if (on_gpu && r < 0 && hw_error_needs_fallback(r)) gpu_failed("decode: " + av_error(r));
         av_frame_free(&f);
         return ok;
+    }
+
+    static std::string av_error(int r) {
+        char buf[AV_ERROR_MAX_STRING_SIZE] = {};
+        av_strerror(r, buf, sizeof(buf));
+        return buf;
+    }
+
+    // NVDEC's frames when the decoder offers them; else (its hwaccel did not start) the first
+    // software format.
+    static AVPixelFormat pick_format(AVCodecContext*, const AVPixelFormat* fmts) {
+        for (const AVPixelFormat* p = fmts; *p != AV_PIX_FMT_NONE; ++p) {
+            if (*p == AV_PIX_FMT_CUDA) return *p;
+        }
+        for (const AVPixelFormat* p = fmts; *p != AV_PIX_FMT_NONE; ++p) {
+            const AVPixFmtDescriptor* d = av_pix_fmt_desc_get(*p);
+            if (d && !(d->flags & AV_PIX_FMT_FLAG_HWACCEL)) return *p;
+        }
+        return fmts[0];
+    }
+
+    // The video decoder, on the GPU when `gpu` (false when that does not open: the caller opens it
+    // on the CPU), else on the CPU with the clip's threads.
+    bool open_video(bool gpu, std::string& error) {
+        if (vdec) avcodec_free_context(&vdec);
+        on_gpu = false;
+        AVStream* s = vs();
+        const AVCodec* vc = avcodec_find_decoder(s->codecpar->codec_id);
+        vdec = vc ? avcodec_alloc_context3(vc) : nullptr;
+        if (!vdec) {
+            error = "no decoder for the video";
+            return false;
+        }
+        avcodec_parameters_to_context(vdec, s->codecpar);
+        vdec->pkt_timebase = s->time_base;
+        if (gpu) {
+            std::string derr;
+            vdec->hw_device_ctx = cuda_device_ref(derr);
+            if (!vdec->hw_device_ctx) {
+                error = derr;
+                avcodec_free_context(&vdec);
+                return false;
+            }
+            vdec->get_format = pick_format;
+            // NVDEC decodes; one thread parses (frame threads would only hold more surfaces).
+            vdec->thread_count = 1;
+        } else {
+            vdec->thread_count = spec.threads;
+            vdec->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
+        }
+        const int r = avcodec_open2(vdec, vc, nullptr);
+        if (r < 0) {
+            error = gpu ? "GPU decoder open failed: " + av_error(r) : "video decoder failed";
+            avcodec_free_context(&vdec);
+            return false;
+        }
+        on_gpu = gpu;
+        gpu_fault_after = gpu ? hw_decode_fault_after() : -1;
+        gpu_frames = 0;
+        return true;
+    }
+
+    // Whether the CUDA hwaccel of this FFmpeg decodes the codec.
+    bool build_has_cuda() const {
+        const AVCodec* vc = avcodec_find_decoder(vs()->codecpar->codec_id);
+        if (!vc) return false;
+        for (int i = 0;; ++i) {
+            const AVCodecHWConfig* c = avcodec_get_hw_config(vc, i);
+            if (!c) return false;
+            if (c->device_type == AV_HWDEVICE_TYPE_CUDA && (c->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)) return true;
+        }
+    }
+
+    // After a GPU failure: the rest of the clip on the CPU.
+    bool fall_back_to_cpu(std::string& error) {
+        log_warn("direct " + spec.path + ": GPU decoding failed (" + gpu_error + "), decoding on the CPU");
+        count_hw_fallback();
+        gpu_broken = false;
+        return open_video(false, error);
     }
 
     void decode_audio(AVPacket* p) {
@@ -239,6 +363,11 @@ struct DirectReader::Impl {
 };
 
 DirectReader::DirectReader() = default;
+
+const char* DirectReader::decoder() const {
+    if (!impl_ || !impl_->vdec) return "none";
+    return impl_->on_gpu && !impl_->gpu_broken ? "nvdec" : "cpu";
+}
 DirectReader::~DirectReader() { close(); }
 
 void DirectReader::close() {
@@ -275,20 +404,41 @@ bool DirectReader::open(const DirectSpec& spec, const VideoFormat& format, std::
         if (static_cast<int>(i) != impl_->vindex && static_cast<int>(i) != impl_->aindex) impl_->in->streams[i]->discard = AVDISCARD_ALL;
     }
     if (impl_->vindex >= 0) {
-        AVStream* vs = impl_->in->streams[impl_->vindex];
-        const AVCodec* vc = avcodec_find_decoder(vs->codecpar->codec_id);
-        impl_->vdec = vc ? avcodec_alloc_context3(vc) : nullptr;
-        if (!impl_->vdec) {
-            error = "no decoder for the video";
-            close();
-            return false;
+        // PLAYER_HW_DECODE: NVDEC when the GPU and the stream allow it, else the CPU.
+        const HwDecode mode = parse_hw_decode(spec.hw).value_or(HwDecode::Auto);
+        HwPlan plan;
+        if (mode != HwDecode::Off) {
+            const AVCodecParameters* par = impl_->in->streams[impl_->vindex]->codecpar;
+            HwStreamInfo info;
+            info.codec = avcodec_get_name(par->codec_id);
+            info.width = par->width;
+            info.height = par->height;
+            if (par->format >= 0) {
+                const char* name = av_get_pix_fmt_name(static_cast<AVPixelFormat>(par->format));
+                info.pix_fmt = name ? name : "";
+            }
+            const bool has_cuda = impl_->build_has_cuda();
+            const std::string unsupported = nvdec_unsupported_reason(info);
+            std::string derr;
+            bool device_ok = false;
+            if (has_cuda && unsupported.empty()) {
+                AVBufferRef* dev = cuda_device_ref(derr);
+                device_ok = dev != nullptr;
+                av_buffer_unref(&dev);
+            }
+            plan = plan_hw_decode(mode, has_cuda, unsupported, device_ok, derr);
         }
-        avcodec_parameters_to_context(impl_->vdec, vs->codecpar);
-        impl_->vdec->pkt_timebase = vs->time_base;
-        impl_->vdec->thread_count = spec.threads;
-        impl_->vdec->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
-        if (avcodec_open2(impl_->vdec, vc, nullptr) < 0) {
-            error = "video decoder failed";
+        std::string gerr;
+        bool opened = plan.gpu && impl_->open_video(true, gerr);
+        if (plan.gpu && !opened) {
+            plan.log = mode == HwDecode::Cuda ? HwLog::Warn : HwLog::Info;
+            plan.message = "decoding on the CPU: " + gerr;
+            count_hw_fallback();
+        }
+        if (opened) count_hw_gpu_open();
+        if (plan.log == HwLog::Warn) log_warn("direct " + spec.path + ": " + plan.message);
+        else if (plan.log == HwLog::Info) log_info("direct " + spec.path + ": " + plan.message);
+        if (!opened && !impl_->open_video(false, error)) {
             close();
             return false;
         }
@@ -367,6 +517,16 @@ bool DirectReader::read(std::int64_t k, std::uint8_t* v210, float* audio, std::u
         }
     };
     while (!failed) {
+        if (d.gpu_broken) {
+            // The GPU failed: the decoder is reopened on the CPU and frame k decoded again from
+            // the key frame before it.
+            if (!d.fall_back_to_cpu(error)) {
+                failed = true;
+                continue;
+            }
+            d.seek(k);
+            continue;
+        }
         drain();
         if (got && audio_ready()) break;
         if (!got && d.flushed) {

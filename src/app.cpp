@@ -2,6 +2,7 @@
 
 #include "anc.hpp"
 #include "http_server.hpp"
+#include "hwdecode.hpp"
 #include "process.hpp"
 #include "nmos.hpp"
 #include "output.hpp"
@@ -548,6 +549,14 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
         os << "# TYPE mxl_test_player_library_bytes gauge\n# TYPE mxl_test_player_upload_bytes_total counter\n";
         os << "# TYPE mxl_test_player_conversion_jobs gauge\n# TYPE mxl_test_player_source_info gauge\n";
         os << "# TYPE mxl_test_player_conversion_duration_seconds histogram\n";
+        os << "# HELP mxl_test_player_decoder_info What decodes the clip on air: nvdec (GPU), cpu or none\n";
+        os << "# TYPE mxl_test_player_decoder_info gauge\n";
+        os << "# HELP mxl_test_player_hw_decode_fallbacks_total GPU decodes that fell back to the CPU (at open or mid-clip)\n";
+        os << "# TYPE mxl_test_player_hw_decode_fallbacks_total counter\n";
+        os << "# HELP mxl_test_player_hw_decode_gpu_opens_total Clips opened on the GPU (NVDEC)\n";
+        os << "# TYPE mxl_test_player_hw_decode_gpu_opens_total counter\n";
+        os << "mxl_test_player_hw_decode_fallbacks_total " << hw_decode_fallbacks() << "\n";
+        os << "mxl_test_player_hw_decode_gpu_opens_total " << hw_decode_gpu_opens() << "\n";
         for (auto& o : outputs) {
             const auto st = o->status();
             const std::string tr = st.value("transport", "stop");
@@ -557,6 +566,7 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
             os << "mxl_test_player_underruns_total{output=\"" << o->index() << "\"} " << o->underruns() << "\n";
             os << "mxl_test_player_loops_total{output=\"" << o->index() << "\"} " << o->loops_done() << "\n";
             os << "mxl_test_player_decode_ahead_frames{output=\"" << o->index() << "\"} " << o->ahead() << "\n";
+            os << "mxl_test_player_decoder_info{output=\"" << o->index() << "\",decoder=\"" << o->decoder() << "\"} 1\n";
             os << "mxl_test_player_stream_missed_total{output=\"" << o->index() << "\"} " << o->stream_missed() << "\n";
             os << "mxl_test_player_ram_clip_bytes{output=\"" << o->index() << "\"} " << o->ram_bytes() << "\n";
             os << "mxl_test_player_source_info{output=\"" << o->index() << "\",source=\"" << st["source"].value("type", "pattern") << "\"} 1\n";
@@ -649,7 +659,10 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
                       {"label", cfg.nmos_label},
                       {"format", cfg.format.name},
                       {"outputs", cfg.outputs},
-                      {"audio_channels", cfg.audio_channels}});
+                      {"audio_channels", cfg.audio_channels},
+                      {"hw_decode", cfg.hw_decode},
+                      {"hw_decode_gpu_opens", hw_decode_gpu_opens()},
+                      {"hw_decode_fallbacks", hw_decode_fallbacks()}});
             return;
         }
         if (path == "/api/v1/config" && req.method == "GET") {
