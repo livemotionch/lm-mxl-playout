@@ -18,6 +18,7 @@ struct DirectSpec {
     std::string scan = "progressive";  // of the source: progressive, interlaced_tff, interlaced_bff
     std::string color_space;           // of the source (ffprobe), "" when not known
     int threads = 4;                   // decoder and filter threads
+    std::string hw = "auto";           // PLAYER_HW_DECODE: auto, cuda, off
 
     // The stream key StreamDecoder opens (Media::mezz): "direct:" and the spec as JSON. A
     // different spec of the same file is another key, so the decoder opens it again.
@@ -48,6 +49,9 @@ public:
     void close();
     bool is_open() const { return impl_ != nullptr; }
     int channels() const { return channels_; }
+    // What decodes the video: "nvdec" (the GPU), "cpu", or "none" (no video, or not open). A GPU
+    // decode that fails (at open or mid-clip) goes on on the CPU, without failing the read.
+    const char* decoder() const;
     // One frame of v210 at the output size and `audio_count` interleaved samples (48 kHz,
     // channels()) from sample `audio_start` of the clip.
     bool read(std::int64_t frame, std::uint8_t* v210, float* audio, std::uint64_t audio_start, int audio_count, std::string& error);

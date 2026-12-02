@@ -3,6 +3,7 @@
 #include "decode.hpp"
 #include "direct.hpp"
 #include "format.hpp"
+#include "hwdecode.hpp"
 #include "media.hpp"
 #include "v210.hpp"
 
@@ -231,6 +232,73 @@ TEST_CASE("a direct video plays any frame: frame-rate conformed, seek to the sam
     REQUIRE(reader.read(13, v210.data(), audio.data(), samples_until_grain(13, fmt.frame_rate), count, err));
     CHECK(audio[0] == doctest::Approx(0.25).epsilon(0.01));
     CHECK(audio[2 * static_cast<std::size_t>(count) - 1] == doctest::Approx(-0.5).epsilon(0.01));
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("a direct video decodes the same pictures with PLAYER_HW_DECODE off and cuda (on the CPU when no GPU is usable)") {
+    const auto dir = temp_dir("mtp-direct-hw");
+    const auto path = (dir / "clip.mkv").string();
+    REQUIRE(write_clip(path, true, true));
+    const VideoFormat fmt = *parse_format("720p25");
+    std::vector<std::uint8_t> v210(v210_size(fmt.width, fmt.height));
+    std::string err;
+    std::vector<int> cpu, cuda;
+    for (const char* mode : {"off", "cuda"}) {
+        DirectSpec spec;
+        spec.path = path;
+        spec.hw = mode;
+        DirectReader reader;
+        REQUIRE(reader.open(spec, fmt, err));
+        const std::string decoder = reader.decoder();
+        if (std::string(mode) == "off") CHECK(decoder == "cpu");
+        else CHECK((decoder == "cpu" || decoder == "nvdec"));
+        auto& seq = std::string(mode) == "off" ? cpu : cuda;
+        for (std::int64_t k : {0, 1, 2, 3, 20, 7, 30}) {
+            REQUIRE_MESSAGE(reader.read(k, v210.data(), nullptr, 0, 0, err), err);
+            seq.push_back(center_luma(v210, fmt));
+        }
+        CHECK(std::string(reader.decoder()) != "none");
+    }
+    REQUIRE(cpu.size() == cuda.size());
+    for (std::size_t i = 0; i < cpu.size(); ++i) CHECK(std::abs(cpu[i] - cuda[i]) <= 4);
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("a GPU decode that fails mid-clip goes on on the CPU with the same pictures (checked where a GPU is usable)") {
+    const auto dir = temp_dir("mtp-direct-hw-fault");
+    const auto path = (dir / "clip.mkv").string();
+    REQUIRE(write_clip(path, true, true));
+    const VideoFormat fmt = *parse_format("720p25");
+    std::vector<std::uint8_t> v210(v210_size(fmt.width, fmt.height));
+    std::string err;
+    std::vector<int> want;
+    {
+        DirectSpec spec;
+        spec.path = path;
+        spec.hw = "off";
+        DirectReader reader;
+        REQUIRE(reader.open(spec, fmt, err));
+        for (std::int64_t k = 0; k < 20; ++k) {
+            REQUIRE(reader.read(k, v210.data(), nullptr, 0, 0, err));
+            want.push_back(center_luma(v210, fmt));
+        }
+    }
+    set_hw_decode_fault_after(6);
+    DirectSpec spec;
+    spec.path = path;
+    spec.hw = "cuda";
+    DirectReader reader;
+    REQUIRE(reader.open(spec, fmt, err));
+    set_hw_decode_fault_after(-1);
+    const bool gpu = std::string(reader.decoder()) == "nvdec";
+    const auto before = hw_decode_fallbacks();
+    for (std::int64_t k = 0; k < 20; ++k) {
+        REQUIRE_MESSAGE(reader.read(k, v210.data(), nullptr, 0, 0, err), err);
+        INFO("frame " << k << (gpu ? " (GPU)" : " (no GPU: CPU)"));
+        CHECK(std::abs(center_luma(v210, fmt) - want[static_cast<std::size_t>(k)]) <= 4);
+    }
+    CHECK(std::string(reader.decoder()) == "cpu");
+    if (gpu) CHECK(hw_decode_fallbacks() == before + 1);
     std::filesystem::remove_all(dir);
 }
 

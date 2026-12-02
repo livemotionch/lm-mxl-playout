@@ -76,6 +76,8 @@ public:
     std::uint64_t underruns() const { return underruns_.load(); }
     std::uint64_t loops_done() const { return loops_.load(); }
     int ahead() const { return ahead_.load(); }
+    // What decodes the clip on air: "nvdec", "cpu" or "none" (from RAM, a still, nothing).
+    const char* decoder() const { return decoder_.load(); }
     std::uint64_t stream_missed() const { return stream_missed_.load(); }
     std::uint64_t ram_bytes() const { return ram_bytes_.load(); }
 
@@ -175,6 +177,7 @@ private:
     std::atomic<std::uint64_t> underruns_{0};
     std::atomic<std::uint64_t> loops_{0};
     std::atomic<int> ahead_{0};
+    std::atomic<const char*> decoder_{"none"};  // a StreamDecoder::decoder() name (static strings)
     std::atomic<std::uint64_t> stream_missed_{0};  // grains of a streamed video whose frame was not decoded in time
     std::atomic<std::uint64_t> ram_bytes_{0};
     // Written by the writer each grain: the playhead (what pause holds), and the frame within the

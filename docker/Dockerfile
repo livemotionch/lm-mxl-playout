@@ -47,8 +47,12 @@ COPY --from=build /tmp/build/lm-mxl-playout /usr/local/bin/lm-mxl-playout
 COPY --from=build /src/web/dist /usr/local/share/lm-mxl-playout/web
 COPY --from=build /src/assets/fonts /usr/local/share/lm-mxl-playout/fonts
 
+# GPU decoding (PLAYER_HW_DECODE): run with `--gpus all` (NVIDIA container toolkit); `video`
+# mounts libnvcuvid, `compute` libcuda. Ubuntu's FFmpeg loads both at run time (ffnvcodec), so
+# without a GPU the image runs as before and decodes on the CPU.
 ENV PLAYER_WEB_ROOT=/usr/local/share/lm-mxl-playout/web \
-    PLAYER_FONT_DIR=/usr/local/share/lm-mxl-playout/fonts
+    PLAYER_FONT_DIR=/usr/local/share/lm-mxl-playout/fonts \
+    NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
 LABEL io.dmf.mxl.revision="${MXL_REF}"
 LABEL org.opencontainers.image.title="lm-mxl-playout"
 LABEL org.opencontainers.image.description="MXL media playout: clips and playlists, cue and take, cut/mix/dip"

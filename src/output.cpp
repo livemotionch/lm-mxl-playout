@@ -342,6 +342,7 @@ Output::Media Output::load_media(const SourceDesc& src, const VideoFormat& fmt) 
         spec.scan = item.original.value("scan", "progressive");
         spec.color_space = item.original.value("color_space", "");
         spec.threads = library_.decode_threads();
+        spec.hw = library_.hw_decode();
         media.ready = fs::exists(spec.path);
         media.ram = false;
         media.mezz = spec.key();
@@ -790,6 +791,7 @@ void Output::writer_main() {
         for (auto& d : decoders_) d->set_format(fmt);
         // A video that streams from its mezzanine; else the stream thread lets go of the old one.
         const bool streaming = !playout_mode && !media->mezz.empty() && media->ready && media->frames > 0 && !media->anim;
+        if (!playout_mode) decoder_ = streaming ? decoders_[0]->decoder() : "none";
         if (!streaming && stream_held) decoders_[0]->release();
         stream_held = streaming;
         const Rational gr = fmt.grain_rate();
@@ -1097,6 +1099,7 @@ void Output::writer_main() {
             if (shown_a.media) item_name = shown_a.media->name;
             else if (pf.a.layer) item_name = shown_a.spec.name;
             ahead_ = shown_a.decoder >= 0 ? decoders_[shown_a.decoder]->ahead() : 0;
+            decoder_ = shown_a.decoder >= 0 && shown_a.media && !shown_a.media->mezz.empty() ? decoders_[shown_a.decoder]->decoder() : "none";
         }
         if (playout_mode && idle) {
             fill_src = black_frame(fmt.width, fmt.height);
@@ -1526,6 +1529,7 @@ nlohmann::json Output::status() const {
                           {"underruns", underruns_.load()},
                           {"loops", loops_.load()},
                           {"decode_ahead", ahead_.load()},
+                          {"decoder", decoder_.load()},
                           {"stream_missed", stream_missed_.load()},
                           {"ram_bytes", ram_bytes_.load()},
                           {"progress", progress},

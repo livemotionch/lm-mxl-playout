@@ -112,6 +112,8 @@ struct Config {
     int convert_concurrency = 1;
     int convert_threads = 2;
     int decode_threads = 4;
+    // PLAYER_HW_DECODE: auto, cuda or off (hwdecode.hpp), normalised to one of those.
+    std::string hw_decode = "auto";
     double loudness_target_lufs = -23;  // PLAYER_LOUDNESS_TARGET: a clip's automatic level
     // PLAYER_LOUDNESS_CHANNELS: the output channels a clip's loudness is measured on (its programme),
     // after its audio map.

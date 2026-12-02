@@ -140,6 +140,7 @@ set(PLAYER_SOURCES
     src/process.cpp
     src/conform.cpp
     src/decode.cpp
+    src/hwdecode.cpp
     src/direct.cpp
     src/media.cpp
     src/audiomap.cpp
@@ -160,6 +161,7 @@ target_link_libraries(player_core
         nlohmann_json::nlohmann_json
         Threads::Threads
         mxl::mxl
+        ${CMAKE_DL_LIBS}
 )
 target_compile_options(player_core PRIVATE -Wall -Wextra -Wno-unused-parameter)
 # GET /api/v1/info reports both.
@@ -170,7 +172,7 @@ target_link_libraries(lm-mxl-playout PRIVATE player_core)
 target_compile_options(lm-mxl-playout PRIVATE -Wall -Wextra)
 
 if(PLAYER_BUILD_TESTS)
-    add_executable(player_tests tests/test_player.cpp tests/test_playout.cpp tests/test_direct.cpp)
+    add_executable(player_tests tests/test_player.cpp tests/test_playout.cpp tests/test_direct.cpp tests/test_hwdecode.cpp)
     target_include_directories(player_tests PRIVATE third_party/doctest)
     target_link_libraries(player_tests PRIVATE player_core)
     target_compile_definitions(player_tests PRIVATE MTP_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
@@ -178,6 +180,9 @@ if(PLAYER_BUILD_TESTS)
     # Lab tool of tests/integration/keying.py: one grain's payload as a reader gets it.
     add_executable(player_grain_dump tests/tools/grain_dump.cpp)
     target_link_libraries(player_grain_dump PRIVATE mxl::mxl)
+    # Lab tool: CPU time of a clip decoded as it plays, per PLAYER_HW_DECODE mode.
+    add_executable(player_decode_bench tests/tools/decode_bench.cpp)
+    target_link_libraries(player_decode_bench PRIVATE player_core)
 endif()
 
 install(TARGETS lm-mxl-playout RUNTIME DESTINATION bin)

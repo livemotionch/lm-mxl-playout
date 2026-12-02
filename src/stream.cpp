@@ -6,12 +6,21 @@
 
 #include <algorithm>
 #include <chrono>
+#include <string_view>
 
 namespace mtp {
 
 StreamDecoder::StreamDecoder(int output, int preroll) : output_(output), preroll_(preroll) {}
 
 StreamDecoder::~StreamDecoder() { stop(); }
+
+const char* StreamDecoder::decoder() const {
+    switch (decoder_.load()) {
+        case 2: return "nvdec";
+        case 1: return "cpu";
+        default: return "none";
+    }
+}
 
 void StreamDecoder::start() {
     stop_ = false;
@@ -159,6 +168,7 @@ void StreamDecoder::main() {
                 reader.close();
                 direct.close();
                 open_path.clear();
+                decoder_ = 0;
             }
             continue;
         }
@@ -207,6 +217,8 @@ void StreamDecoder::main() {
             continue;
         }
         last_error.clear();
+        // A direct clip can fall back from the GPU to the CPU while it plays.
+        decoder_ = is_direct ? (std::string_view(direct.decoder()) == "nvdec" ? 2 : std::string_view(direct.decoder()) == "cpu" ? 1 : 0) : 1;
         std::lock_guard lock(mu_);
         if (gen == gen_ && mezz == mezz_) {
             window_.push_back(std::move(next));
