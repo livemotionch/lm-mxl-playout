@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(lm-mxl-playout VERSION 2.0.0 LANGUAGES CXX C)
+project(lm-mxl-playout VERSION 2.1.0 LANGUAGES CXX C)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -142,6 +142,7 @@ set(PLAYER_SOURCES
     src/decode.cpp
     src/direct.cpp
     src/media.cpp
+    src/audiomap.cpp
     src/mxl_io.cpp
     src/http_server.cpp
     src/nmos.cpp

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "audiomap.hpp"
 #include "config.hpp"
 #include "format.hpp"
 
@@ -35,6 +36,10 @@ struct LibraryItem {
     // The loudness of the original (EBU R128): status (queued, measuring, ready, failed, none for
     // no audio), integrated_lufs, true_peak_dbtp, lra_lu, error.
     nlohmann::json level = nlohmann::json::object();
+    // The audio map (audiomap.hpp): which output channel takes which channel of the clip, applied at
+    // playout. Without one (`has_audio_map` false) channel n plays on output n, a mono clip on 1 and 2.
+    bool has_audio_map = false;
+    std::vector<Crosspoint> audio_map;
     int crossfade_ms = 0;
     int map_channels = 0;  // 0 = keep source, pad
     // Plays the original as it is (no conversion): its `conversions` entries say `direct`.
@@ -75,7 +80,8 @@ public:
     void mark_used(const std::string& id, bool used);
     // {"gain_db": dB} sets the gain by hand (and ends `loudness`); {"loudness": true} sets it to
     // the target from the measurement, now or when the measurement is done. {"measure": true}
-    // measures the original again.
+    // measures the original again. {"audio_map": [...] | null} sets the audio map and measures
+    // again (the loudness is measured on what plays).
     bool set_level(const std::string& id, const nlohmann::json& body, std::string& error);
     double loudness_target() const { return cfg_.loudness_target_lufs; }
     void purge_uploads();

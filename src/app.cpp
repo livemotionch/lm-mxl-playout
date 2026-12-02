@@ -855,8 +855,8 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
                 std::string err;
                 auto cur = library.get(id);
                 if (!b.contains("tags")) tags = cur.tags;
-                // The clip's level: gain_db, loudness (to the target), measure.
-                if ((b.contains("gain_db") || b.contains("loudness") || b.contains("measure")) && !library.set_level(id, b, err)) {
+                // The clip's level: gain_db, loudness (to the target), measure; its audio map.
+                if ((b.contains("gain_db") || b.contains("loudness") || b.contains("measure") || b.contains("audio_map")) && !library.set_level(id, b, err)) {
                     text(json{{"error", err}}, 400);
                     return;
                 }

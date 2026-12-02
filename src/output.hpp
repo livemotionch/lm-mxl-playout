@@ -156,9 +156,13 @@ private:
     SourceDesc load_src_;
     bool load_override_ = false;
     std::atomic<std::shared_ptr<const Media>> published_;
-    // Each library item's gain (linear, only those not 0 dB), applied to its sound at playout:
-    // set from the library (refresh_gains), so a level change is heard at once.
-    using Gains = std::unordered_map<std::string, float>;
+    // Each library item's gain (linear) and audio map, applied to its sound at playout (only items
+    // with a gain or a map): set from the library (refresh_gains), so a change is heard at once.
+    struct ClipSound {
+        float gain = 1.f;
+        std::vector<LinearPoint> map;  // empty: channel n to output n
+    };
+    using Gains = std::unordered_map<std::string, ClipSound>;
     std::atomic<std::shared_ptr<const Gains>> gains_{std::make_shared<const Gains>()};
     void refresh_gains();
 

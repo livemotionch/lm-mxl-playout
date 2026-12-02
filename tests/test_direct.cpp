@@ -390,3 +390,136 @@ TEST_CASE("an item converted with loudnorm before the clip level is converted ag
     CHECK(it.level.at("status") == "queued");
     std::filesystem::remove_all(dir);
 }
+
+TEST_CASE("an audio map: checked, sorted, kept; a mono clip plays on 1 and 2; none plays channel n on n") {
+    std::vector<Crosspoint> m;
+    std::string err;
+    REQUIRE(parse_audio_map(nlohmann::json::parse(R"([{"out":2,"in":1},{"out":1,"in":2,"gain_db":-3}])"), m, err));
+    REQUIRE(m.size() == 2);
+    CHECK(m[0].out == 1);
+    CHECK(m[0].gain_db == -3);
+    CHECK(audio_map_json(m) == nlohmann::json::parse(R"([{"out":1,"in":2,"gain_db":-3.0},{"out":2,"in":1}])"));
+    CHECK(parse_audio_map(nullptr, m, err));
+    CHECK(m.empty());
+    CHECK_FALSE(parse_audio_map(nlohmann::json::parse(R"([{"out":0,"in":1}])"), m, err));
+    CHECK_FALSE(parse_audio_map(nlohmann::json::parse(R"([{"out":1,"in":65}])"), m, err));
+    CHECK_FALSE(parse_audio_map(nlohmann::json::parse(R"([{"out":1,"in":1,"gain_db":20}])"), m, err));
+    CHECK_FALSE(parse_audio_map(nlohmann::json::parse(R"([{"out":1,"in":1},{"out":1,"in":1,"gain_db":-1}])"), m, err));
+    CHECK_FALSE(parse_audio_map(nlohmann::json::parse(R"({"out":1})"), m, err));
+
+    CHECK(effective_map(false, {}, 2).empty());
+    CHECK(effective_map(false, {}, 1) == std::vector<Crosspoint>{{1, 1, 0}, {2, 1, 0}});
+    CHECK(effective_map(true, {}, 1).empty());  // an empty map is silence, not the default
+    CHECK(effective_map(true, {{1, 2, 0}}, 2) == std::vector<Crosspoint>{{1, 2, 0}});
+}
+
+TEST_CASE("mixing through an audio map: swap, one side on both, a downmix, and none") {
+    // Two samples of a 3-channel clip.
+    const std::vector<float> clip = {0.1f, 0.2f, 0.4f, 0.1f, 0.2f, 0.4f};
+    auto run = [&](const std::vector<Crosspoint>& points, int channels) {
+        std::vector<float> planar(static_cast<std::size_t>(channels) * 2, 0.f);
+        mix_mapped(planar.data(), channels, 2, 3, linear_map(points), [&](std::uint32_t i) { return clip.data() + i * 3; }, [](std::uint32_t) { return 1.f; });
+        return planar;  // plane by plane
+    };
+    auto swap = run({{1, 2, 0}, {2, 1, 0}}, 2);
+    CHECK(swap[0] == doctest::Approx(0.2f));
+    CHECK(swap[2] == doctest::Approx(0.1f));
+    auto left = run({{1, 1, 0}, {2, 1, 0}}, 2);
+    CHECK(left[2] == doctest::Approx(0.1f));
+    auto mono = run({{1, 1, -6.0206}, {1, 2, -6.0206}}, 2);
+    CHECK(mono[0] == doctest::Approx(0.15f).epsilon(0.001));
+    CHECK(mono[2] == 0.f);  // output 2 takes nothing
+    auto as_is = run({}, 2);  // channel n on n, the third left out
+    CHECK(as_is[0] == doctest::Approx(0.1f));
+    CHECK(as_is[2] == doctest::Approx(0.2f));
+    auto wide = run({{4, 3, 0}}, 2);  // an output the output does not have is left out
+    CHECK(wide[0] == 0.f);
+}
+
+TEST_CASE("the loudness is measured on the programme's channels through the map; astats per channel is read") {
+    CHECK(parse_channel_list("1-2") == std::vector<int>{1, 2});
+    CHECK(parse_channel_list("3,1-2, 9") == std::vector<int>{1, 2, 3, 9});
+    CHECK(parse_channel_list("x").empty());
+    CHECK(measure_pan({}, 16, {1, 2}) == "pan=stereo|c0=c0|c1=c1");
+    CHECK(measure_pan({}, 1, {1, 2}) == "pan=stereo|c0=c0|c1=0*c0");
+    CHECK(measure_pan({{1, 2, 0}, {2, 2, 0}}, 2, {1, 2}) == "pan=stereo|c0=1.000000*c1|c1=1.000000*c1");
+    CHECK(measure_pan({{1, 3, -6.0206}, {1, 4, -6.0206}}, 6, {1}) == "pan=mono|c0=0.500000*c2+0.500000*c3");
+
+    const std::string log = "[Parsed_astats_3 @ 0x1] Channel: 1\n[Parsed_astats_3 @ 0x1] Peak level dB: -18.0\n[Parsed_astats_3 @ 0x1] RMS level dB: -21.0\n"
+                            "[Parsed_astats_3 @ 0x1] Channel: 2\n[Parsed_astats_3 @ 0x1] Peak level dB: -inf\n[Parsed_astats_3 @ 0x1] RMS level dB: -inf\n"
+                            "[Parsed_astats_3 @ 0x1] Channel: 3\n[Parsed_astats_3 @ 0x1] Peak level dB: -75.5\n";
+    const auto ch = parse_astats_channels(log);
+    REQUIRE(ch.size() == 3);
+    CHECK(ch[0].at("peak_dbfs") == doctest::Approx(-18.0));
+    CHECK_FALSE(ch[0].at("silent").get<bool>());
+    CHECK(ch[1].at("peak_dbfs").is_null());
+    CHECK(ch[1].at("silent").get<bool>());
+    CHECK(ch[2].at("silent").get<bool>());  // under -60 dBFS
+}
+
+TEST_CASE("a clip's audio map: set, checked, kept, measured again; a 16-channel deliverable is measured on 1-2") {
+    const auto dir = temp_dir("mtp-audiomap");
+    Config cfg;
+    cfg.library_dir = (dir / "library").string();
+    const VideoFormat fmt = *parse_format("720p25");
+    const bool have_ffmpeg = std::system("ffmpeg -hide_banner -version > /dev/null 2>&1") == 0;
+    if (!have_ffmpeg) {
+        std::filesystem::remove_all(dir);
+        return;
+    }
+    // The programme (a 1 kHz tone) on 1-2, the same tone on 3-16 (stems, international sound).
+    const auto wide = (dir / "wide.wav").string();
+    REQUIRE(std::system(("ffmpeg -hide_banner -loglevel error -y -f lavfi -i sine=frequency=1000:duration=3:sample_rate=48000 -filter_complex "
+                         "\"[0]volume=-12dB,asplit=16[a0][a1][a2][a3][a4][a5][a6][a7][a8][a9][a10][a11][a12][a13][a14][a15];"
+                         "[a0][a1][a2][a3][a4][a5][a6][a7][a8][a9][a10][a11][a12][a13][a14][a15]amerge=inputs=16\" " + wide).c_str()) == 0);
+    // A mono tone.
+    const auto mono = (dir / "mono.wav").string();
+    REQUIRE(std::system(("ffmpeg -hide_banner -loglevel error -y -f lavfi -i sine=frequency=1000:duration=3:sample_rate=48000 -af volume=-12dB " + mono).c_str()) == 0);
+    std::string err, wide_id, mono_id;
+    double wide_lufs = 0;
+    {
+        Library library(cfg);
+        wide_id = library.ingest_file(wide, "wide", {{"loudness", true}}, fmt).id;
+        mono_id = library.ingest_file(mono, "mono", {{"loudness", true}}, fmt).id;
+        library.start();
+        auto wait = [&](const std::string& id) {
+            for (int i = 0; i < 200 && library.get(id).level.value("status", "") != "ready"; ++i) usleep(50000);
+            return library.get(id);
+        };
+        auto w = wait(wide_id);
+        REQUIRE(w.level.at("status") == "ready");
+        // -30 dBFS peak tone on two channels: -30 LUFS as stereo (on all 16 it read about -20.6).
+        wide_lufs = w.level.at("integrated_lufs").get<double>();
+        CHECK(wide_lufs == doctest::Approx(-30.0).epsilon(0.02));
+        CHECK(w.level.at("measured_on").at("channels") == nlohmann::json::array({1, 2}));
+        CHECK(w.level.at("channels").size() == 16);
+        CHECK(w.original.contains("audio_layout"));
+        auto m = wait(mono_id);
+        REQUIRE(m.level.at("status") == "ready");
+        // Played on 1 and 2: measured as both sides, as the stereo one.
+        CHECK(m.level.at("integrated_lufs").get<double>() == doctest::Approx(-30.0).epsilon(0.02));
+        CHECK(m.level.at("measured_on").at("mapped").get<bool>());
+
+        // Only channel 1, on both sides at -6 dB: measured again, 6 dB lower.
+        REQUIRE(library.set_level(wide_id, {{"audio_map", nlohmann::json::parse(R"([{"out":1,"in":1,"gain_db":-6},{"out":2,"in":1,"gain_db":-6}])")}}, err));
+        CHECK(library.get(wide_id).has_audio_map);
+        auto again = wait(wide_id);
+        REQUIRE(again.level.at("status") == "ready");
+        CHECK(again.level.at("integrated_lufs").get<double>() == doctest::Approx(wide_lufs - 6).epsilon(0.02));
+        CHECK(again.level.at("integrated_lufs").get<double>() + again.gain_db == doctest::Approx(-23).epsilon(0.01));
+        CHECK_FALSE(library.set_level(wide_id, {{"audio_map", "LR"}}, err));
+        library.stop();
+    }
+    {
+        Library library(cfg);  // kept
+        const auto it = library.get(wide_id);
+        CHECK(it.has_audio_map);
+        CHECK(it.audio_map.size() == 2);
+        CHECK(library.to_json(it).at("audio_map").size() == 2);
+        std::string e;
+        REQUIRE(library.set_level(wide_id, {{"audio_map", nullptr}}, e));  // back to as it is
+        CHECK_FALSE(library.get(wide_id).has_audio_map);
+        CHECK(library.to_json(library.get(wide_id)).at("audio_map").is_null());
+    }
+    std::filesystem::remove_all(dir);
+}

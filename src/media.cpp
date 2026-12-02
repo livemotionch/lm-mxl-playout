@@ -43,6 +43,13 @@ json probe_json(const std::string& path) {
     }
 }
 
+// The channel layout of the first audio stream ("stereo", "5.1(side)", "unknown"), "" without one.
+std::string audio_layout_of(const json& probe) {
+    for (const auto& st : probe.value("streams", json::array()))
+        if (st.value("codec_type", "") == "audio") return st.value("channel_layout", std::string("unknown"));
+    return "";
+}
+
 bool is_animated_codec(const std::string& codec) {
     return codec == "gif" || codec == "apng" || codec == "webp";
 }
@@ -63,6 +70,11 @@ LibraryItem item_from_json(const json& el) {
     it.loudness = el.value("loudness", false);
     it.crossfade_ms = el.value("crossfade_ms", 0);
     it.map_channels = el.value("map_channels", 0);
+    if (el.contains("audio_map") && !el.at("audio_map").is_null()) {
+        std::string err;
+        if (parse_audio_map(el.at("audio_map"), it.audio_map, err)) it.has_audio_map = true;
+        else log_error("library: " + it.name + ": its audio map is left out (" + err + ")");
+    }
     it.conversions = el.value("conversions", json::object());
     it.direct = el.value("direct", false);
     it.gain_db = std::clamp(el.value("gain_db", 0.0), kGainMinDb, kGainMaxDb);
@@ -75,6 +87,8 @@ LibraryItem item_from_json(const json& el) {
             log_info("library: " + it.name + " is converted again: loudness is a gain at playout now");
         }
     }
+    // Measured before 2.1.0 on every channel of the file: measured again on what plays.
+    if (it.level.value("status", "") == "ready" && !it.level.contains("measured_on")) it.level = json::object();
     const auto status = it.level.value("status", "");
     // Measured at the next start (an item from before 2.2.0, or one the last run measured).
     if (status.empty() || status == "measuring")
@@ -407,6 +421,8 @@ nlohmann::json Library::to_json(const LibraryItem& it) const {
                 {"loudness_target_lufs", cfg_.loudness_target_lufs},
                 {"crossfade_ms", it.crossfade_ms},
                 {"map_channels", it.map_channels},
+                {"audio_map", it.has_audio_map ? audio_map_json(it.audio_map) : json(nullptr)},
+                {"loudness_channels", parse_channel_list(cfg_.loudness_channels)},
                 {"conversions", it.conversions},
                 {"direct", it.direct},
                 {"in_use", it.in_use}};
@@ -465,7 +481,7 @@ void Library::enqueue(const std::string& id, const VideoFormat& format) {
 
 LibraryItem Library::ingest_file(const std::string& path, const std::string& name, const nlohmann::json& options, const VideoFormat& format) {
     const auto probed = probe_json(path);
-    std::string vcodec, acodec, rate = "0/1", scan = "progressive", color_space;
+    std::string vcodec, acodec, alayout, rate = "0/1", scan = "progressive", color_space;
     int w = 0, h = 0, ach = 0;
     double duration = 0, video_duration = 0;
     int vframes = 0;
@@ -486,6 +502,7 @@ LibraryItem Library::ingest_file(const std::string& path, const std::string& nam
         } else if (st.value("codec_type", "") == "audio" && ach == 0) {
             acodec = st.value("codec_name", "");
             ach = st.value("channels", st.value("nb_channels", 0));
+            alayout = st.value("channel_layout", std::string("unknown"));
         }
     }
     if (vcodec.empty() && !probed.contains("streams")) vcodec = probe_video_codec(path);  // without ffprobe
@@ -534,6 +551,7 @@ LibraryItem Library::ingest_file(const std::string& path, const std::string& nam
                        {"scan", scan},
                        {"duration", duration},
                        {"audio_channels", ach},
+                       {"audio_layout", alayout},
                        {"frames", vframes},
                        {"color_space", color_space},
                        {"video_duration", video_duration}};
@@ -1141,12 +1159,30 @@ bool Library::set_level(const std::string& id, const json& body, std::string& er
             error = "loudness must be true or false";
             return false;
         }
+        std::vector<Crosspoint> map;
+        if (body.contains("audio_map")) {
+            if (!parse_audio_map(body.at("audio_map"), map, error)) return false;
+            if (it.original.value("audio_codec", "").empty()) {
+                error = "the clip has no audio";
+                return false;
+            }
+        }
         if (body.value("measure", false)) {
             if (it.original.value("audio_codec", "").empty()) {
                 error = "the clip has no audio";
                 return false;
             }
             it.level = json{{"status", "queued"}};
+        }
+        // A new audio map changes what plays, so the loudness is measured again (the gain it has
+        // stays until then, and follows the measurement with `loudness`).
+        if (body.contains("audio_map")) {
+            const bool has = !body.at("audio_map").is_null();
+            if (has != it.has_audio_map || map != it.audio_map) {
+                it.has_audio_map = has;
+                it.audio_map = map;
+                it.level = json{{"status", "queued"}};
+            }
         }
         if (body.contains("gain_db")) {
             it.gain_db = body.at("gain_db").get<double>();
@@ -1161,11 +1197,16 @@ bool Library::set_level(const std::string& id, const json& body, std::string& er
     return true;
 }
 
-// Measures one clip at a time (EBU R128, ffmpeg's ebur128 filter on the first audio stream):
-// the audio only, so it takes a few seconds per hour of a file.
+// Measures one clip at a time, the audio only, so it takes a few seconds per hour of a file: the
+// loudness (EBU R128, ffmpeg's ebur128) of what plays on the programme's output channels
+// (PLAYER_LOUDNESS_CHANNELS) through the clip's audio map, and the peak and RMS of each channel of
+// the clip (astats), in one pass over its first audio stream.
 void Library::measurer() {
     while (!stop_) {
         std::string id, path, name;
+        std::vector<Crosspoint> map;
+        int channels = 0;
+        bool probe_layout = false;
         {
             std::lock_guard lock(mu_);
             for (auto& it : items_) {
@@ -1174,6 +1215,9 @@ void Library::measurer() {
                 id = it.id;
                 name = it.name;
                 path = (fs::path(item_dir(it.id)) / it.original.value("filename", "original.bin")).string();
+                channels = it.original.value("audio_channels", 0);
+                map = effective_map(it.has_audio_map, it.audio_map, channels);
+                probe_layout = !it.original.contains("audio_layout");
                 break;
             }
         }
@@ -1183,11 +1227,20 @@ void Library::measurer() {
         }
         if (on_change) on_change();
         const auto t0 = std::chrono::steady_clock::now();
-        auto r = run_process({"ffmpeg", "-hide_banner", "-nostats", "-nostdin", "-i", path, "-map", "0:a:0", "-vn", "-sn", "-dn", "-af",
-                              "ebur128=peak=true:framelog=quiet", "-f", "null", "-"});
+        // Items from before 2.1.0 learn their channel layout here (new ones at the upload).
+        std::string layout;
+        if (probe_layout) layout = audio_layout_of(probe_json(path));
+        const auto measured = parse_channel_list(cfg_.loudness_channels);
+        const auto pan = measure_pan(map, std::max(1, channels), measured);
+        const std::string graph = "[0:a:0]asplit=2[m][s];[m]" + pan + ",ebur128=peak=true:framelog=quiet[mo];[s]astats=measure_overall=none:measure_perchannel=Peak_level+RMS_level[so]";
+        auto r = run_process({"ffmpeg", "-hide_banner", "-nostats", "-nostdin", "-i", path, "-vn", "-sn", "-dn", "-filter_complex", graph, "-map", "[mo]",
+                              "-map", "[so]", "-f", "null", "-"});
         json level;
         if (r.code == 0 && parse_ebur128(r.output, level)) {
             level["status"] = "ready";
+            // What the loudness is of: the output channels, after the clip's map (or as it is).
+            level["measured_on"] = json{{"channels", measured}, {"mapped", !map.empty()}};
+            level["channels"] = parse_astats_channels(r.output);
             level["seconds"] = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         } else {
             auto tail = r.output.size() > 400 ? r.output.substr(r.output.size() - 400) : r.output;
@@ -1200,6 +1253,7 @@ void Library::measurer() {
                 if (it.id != id) continue;
                 if (it.level.value("status", "") != "measuring") break;  // measured again meanwhile
                 it.level = level;
+                if (probe_layout) it.original["audio_layout"] = layout;
                 if (it.loudness) it.gain_db = auto_gain(it);
                 save_item(it);
                 save_index();

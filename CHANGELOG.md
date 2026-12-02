@@ -1,5 +1,24 @@
 # Changelog
 
+## 2.1.0 (2026-12-02)
+
+### Audio map
+
+- **A clip's channels to other output channels, at playout.** `PATCH /api/v1/library/{id}` with `audio_map`, a list of crosspoints `{"out": 1, "in": 2, "gain_db": -3}` (channels 1 to 64, gain −60 to +12 dB, each crosspoint once; output = matrix × clip), or `null` for none. It is applied while the clip plays, like its level, on every output and from RAM, streamed and played as uploaded, so a clip delivered with a wrong mix plays right without a conversion: swapped (R / L), one side on both (L / L, R / R), the programme on other channels (3–4 as 1–2), a downmix (stereo to mono, 5.1 to stereo). A change is crossfaded across one grain, so it does not click on air. `in` counts the channels of the original (a conversion keeps them in order).
+- **A mono clip plays on channels 1 and 2.** Without a map, channel n still plays on output n; a clip whose original has one channel played on the left only.
+- The item has `audio_map` and `original.audio_layout` (ffprobe's channel layout, as `stereo`, `5.1(side)`, `unknown`); items from before learn it at their next measurement.
+
+### The loudness of what plays
+
+- **Measured on the programme, through the map.** The loudness was that of every channel of the file summed (EBU R128), so a deliverable with more than its programme mix (8 or 16 channels with stems or international sound, 5.1) was measured several dB too loud and the automatic level turned it down too far; a mono clip was measured as one channel. Now it is the loudness of what plays on the output channels of the programme (`PLAYER_LOUDNESS_CHANNELS`, `1-2`), through the clip's audio map (or as it plays without one). A tone on 16 channels with the programme on 1–2 read −20.6 LUFS and reads −30.1 now, as the same tone in stereo.
+- **Per channel:** `level.channels` has the peak and RMS of each channel of the clip, and `silent` (peak under −60 dBFS), from the same pass (astats); `level.measured_on` says on which output channels and whether through a map.
+- A new map measures the clip again; with the automatic level its gain follows. Items measured before 2.1.0 are measured again once at the start.
+
+### Tests
+
+- Unit tests of the map (checked, sorted, kept; mixing: swap, one side on both, a downmix, none), of the measurement filter and of astats, and of the library: a 16-channel deliverable measured on 1–2, a mono clip measured as played on both sides, a map measured again and the automatic gain following it.
+- `tests/integration/audiomap.py` reads the output's meters on 4 channels while a 4-channel and a mono clip play: as it is, swapped, one channel on both at −6 dB, channel 3 taken as 1 and 2, back, and a mono clip on 1 and 2, played as uploaded, converted, and converted and streamed.
+
 ## 2.0.0 (2026-11-30)
 
 The Livemotion fork of mxl-test-player 1.3.3 as a media playout. See README "Playout".

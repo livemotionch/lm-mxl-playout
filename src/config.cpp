@@ -1,5 +1,6 @@
 #include "config.hpp"
 
+#include "audiomap.hpp"
 #include "util.hpp"
 
 #include <nlohmann/json.hpp>
@@ -183,6 +184,7 @@ void validate(Config& c) {
     if (c.preroll_frames < 1 || c.preroll_frames > 250) throw ConfigError("PLAYER_PREROLL_FRAMES out of range");
     if (c.decode_threads < 1 || c.decode_threads > 64) throw ConfigError("PLAYER_DECODE_THREADS must be 1..64");
     if (!(c.loudness_target_lufs >= -60 && c.loudness_target_lufs <= 0)) throw ConfigError("PLAYER_LOUDNESS_TARGET must be -60..0 LUFS");
+    if (parse_channel_list(c.loudness_channels).empty()) throw ConfigError("PLAYER_LOUDNESS_CHANNELS must list output channels, as 1-2");
     if (c.web_port < 1 || c.web_port > 65535) throw ConfigError("WEB_PORT out of range");
     if (c.nmos_port < 1 || c.nmos_port > 65535) throw ConfigError("NMOS_PORT out of range");
     if (c.nmos_registry_port < 1 || c.nmos_registry_port > 65535) throw ConfigError("NMOS_REGISTRY_PORT out of range");
@@ -435,6 +437,7 @@ Config load_config(const std::string& file_path, const char* const* envp) {
     c.preroll_frames = pick_int("PLAYER_PREROLL_FRAMES", "preroll_frames", 25);
     c.decode_threads = pick_int("PLAYER_DECODE_THREADS", "decode_threads", 4);
     c.loudness_target_lufs = pick_dbl("PLAYER_LOUDNESS_TARGET", "loudness_target_lufs", -23);
+    c.loudness_channels = pick_str("PLAYER_LOUDNESS_CHANNELS", "loudness_channels", "1-2");
     {
         const auto cue = pick_str("PLAYER_CUE_MODE", "cue_mode", "park");
         if (cue != "park" && cue != "background") throw ConfigError("PLAYER_CUE_MODE must be park or background");
@@ -545,6 +548,7 @@ Config load_config(const std::string& file_path, const char* const* envp) {
         {"PLAYER_PREROLL_FRAMES", std::to_string(c.preroll_frames)},
         {"PLAYER_DECODE_THREADS", std::to_string(c.decode_threads)},
         {"PLAYER_LOUDNESS_TARGET", num(c.loudness_target_lufs)},
+        {"PLAYER_LOUDNESS_CHANNELS", c.loudness_channels},
         {"PLAYER_CUE_MODE", cue_mode_name(c.cue_mode)},
         {"PLAYER_AUTO_TAKE", c.auto_take ? "true" : "false"},
         {"PLAYER_FONT_DIR", c.font_dir},

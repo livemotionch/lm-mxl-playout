@@ -113,6 +113,9 @@ struct Config {
     int convert_threads = 2;
     int decode_threads = 4;
     double loudness_target_lufs = -23;  // PLAYER_LOUDNESS_TARGET: a clip's automatic level
+    // PLAYER_LOUDNESS_CHANNELS: the output channels a clip's loudness is measured on (its programme),
+    // after its audio map.
+    std::string loudness_channels = "1-2";
     double ram_clip_max_s = 20;
     int ram_budget_mb = 4096;
     int preroll_frames = 25;

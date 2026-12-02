@@ -232,7 +232,9 @@ progress in the UI. For video items:
    option at upload, by FFmpeg's motion-interpolating filter (slow; quality
    preview first).
 2. **Audio**: resample to 48 kHz, map to the output channel count (default: keep
-   source channels, pad with silence; mapping selectable at upload), loudness
+   source channels, pad with silence; mapping selectable at upload; at playout a
+   clip's audio map routes its channels to output channels at a gain each, without
+   a conversion, and a mono clip plays on 1 and 2), loudness
    normalisation optional (EBU R 128, target −23 LUFS, off by default).
 3. **Loop conforming**: trim to an integer number of frames; make audio length
    exactly match video length at 48 kHz for the target rate cadence, so that loops
