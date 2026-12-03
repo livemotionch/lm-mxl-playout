@@ -25,10 +25,12 @@ COPY --from=webui /web/dist /src/web/dist
 WORKDIR /src
 # FetchContent pulls MXL at the pin recorded in CMakeLists.txt (MXL_REF is the
 # image label; the CMake pin is the build pin and must stay the same commit).
+# UNIT_TESTS=0 skips the unit tests (Livemotion's image builds: build and a smoke test only).
+ARG UNIT_TESTS=1
 RUN cmake -S /src -B /tmp/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
         -DBUILD_SHARED_LIBS=OFF \
     && cmake --build /tmp/build -j"$(nproc)" \
-    && /tmp/build/player_tests
+    && if [ "${UNIT_TESTS}" = 1 ]; then /tmp/build/player_tests; fi
 
 FROM ubuntu:24.04 AS runtime
 ARG MXL_REF
