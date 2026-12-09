@@ -141,12 +141,21 @@ std::uint8_t* MxlFlow::open_grain(std::uint64_t index, std::size_t& size) {
     return payload;
 }
 
-bool MxlFlow::commit_grain() {
+bool MxlFlow::commit_grain(bool invalid) {
     if (!writer_ || !open_ || !open_->open) return false;
     open_->open = false;
-    open_->info.flags = 0;
+    open_->info.flags = invalid ? MXL_GRAIN_FLAG_INVALID : 0;
     open_->info.validSlices = open_->info.totalSlices;
     return mxlFlowWriterCommitGrain(static_cast<mxlFlowWriter>(writer_), &open_->info) == MXL_STATUS_OK;
+}
+
+std::size_t MxlFlow::grain_size(Rational rate) {
+    if (!writer_) return 0;
+    mxlGrainInfo info{};
+    std::uint8_t* payload = nullptr;
+    if (mxlFlowWriterOpenGrain(static_cast<mxlFlowWriter>(writer_), current_index(rate), &info, &payload) != MXL_STATUS_OK) return 0;
+    mxlFlowWriterCancelGrain(static_cast<mxlFlowWriter>(writer_));
+    return info.grainSize;
 }
 
 void MxlFlow::open(MxlSession& session, const std::string& flow_json) {

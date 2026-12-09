@@ -1,0 +1,1 @@
+include/mxl-gpu/gpu.h of https://github.com/livemotionch/mxl-gpu at tag v0.2.0 (MIT, see LICENSE). libmxl-gpu is loaded at run time (src/gpuflow.cpp).

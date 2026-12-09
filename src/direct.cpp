@@ -1,6 +1,7 @@
 #include "direct.hpp"
 
 #include "decode.hpp"
+#include "gpu.hpp"
 #include "hwdecode.hpp"
 #include "util.hpp"
 #include "v210.hpp"
@@ -124,6 +125,15 @@ struct DirectReader::Impl {
     std::int64_t gpu_frames = 0;
     AVFrame* sw = nullptr;
 
+    // Frames kept on the GPU (spec.gpu_frames): the graph takes NVDEC's CUDA frames and only
+    // picks them in time (fps); each picked frame is copied out of NVDEC's surface into a
+    // gpu::Frame with its conversion plan. `gpu_graph`: the current graph is such a graph.
+    bool gpu_graph = false;
+    std::shared_ptr<const gpu::DevicePlan> dplan;
+    std::string dplan_key;
+    std::unique_ptr<gpu::Stream> stream;
+    std::string gpu_out_reason;
+
     ~Impl() {
         for (auto* p : pending) av_packet_free(&p);
         if (sw) av_frame_free(&sw);
@@ -169,7 +179,24 @@ struct DirectReader::Impl {
         inputs->filter_ctx = sink;
         inputs->pad_idx = 0;
         inputs->next = nullptr;
-        const auto chain = conform_filter(spec.fit, "drop", spec.scan, spec.color_space, fmt);
+        // A graph of NVDEC's frames kept on the GPU only picks them in time: the scaling and the
+        // format are the GPU conversion's (the same integers as the conform filters).
+        gpu_graph = f->format == AV_PIX_FMT_CUDA;
+        if (gpu_graph) {
+            AVBufferSrcParameters* par = av_buffersrc_parameters_alloc();
+            par->hw_frames_ctx = f->hw_frames_ctx;
+            const int pr = av_buffersrc_parameters_set(src, par);
+            av_free(par);
+            if (pr < 0) {
+                error = "filter graph: CUDA frames refused";
+                avfilter_inout_free(&inputs);
+                avfilter_inout_free(&outputs);
+                avfilter_graph_free(&graph);
+                return false;
+            }
+        }
+        const std::string prog = std::to_string(fmt.interlaced() ? fmt.frame_rate.num * 2 : fmt.frame_rate.num) + "/" + std::to_string(fmt.frame_rate.den);
+        const auto chain = gpu_graph ? "fps=" + prog : conform_filter(spec.fit, "drop", spec.scan, spec.color_space, fmt);
         const int r = avfilter_graph_parse_ptr(graph, chain.c_str(), &inputs, &outputs, nullptr);
         avfilter_inout_free(&inputs);
         avfilter_inout_free(&outputs);
@@ -223,6 +250,8 @@ struct DirectReader::Impl {
                     gpu_failed("NVDEC did not start for the stream");
                 } else if (gpu_fault_after >= 0 && gpu_frames++ >= gpu_fault_after) {
                     gpu_failed("injected fault after " + std::to_string(gpu_fault_after) + " frames");
+                } else if (keep_on_gpu(f)) {
+                    ok = push_video(f, error);
                 } else {
                     if (!sw) sw = av_frame_alloc();
                     av_frame_unref(sw);
@@ -239,6 +268,70 @@ struct DirectReader::Impl {
         if (on_gpu && r < 0 && hw_error_needs_fallback(r)) gpu_failed("decode: " + av_error(r));
         av_frame_free(&f);
         return ok;
+    }
+
+    // Whether NVDEC's frame `f` goes into the graph as it is (kept on the GPU): asked for, and
+    // the GPU conversion covers it. Decided on the first frame of a graph (after an open or a
+    // seek) and kept for that graph.
+    bool keep_on_gpu(const AVFrame* f) {
+        if (!spec.gpu_frames) return false;
+        if (graph) return gpu_graph;
+        GpuConvertInput in;
+        const auto* frames = f->hw_frames_ctx ? reinterpret_cast<const AVHWFramesContext*>(f->hw_frames_ctx->data) : nullptr;
+        const char* name = frames ? av_get_pix_fmt_name(frames->sw_format) : nullptr;
+        in.pix_fmt = name ? name : "";
+        in.width = f->width;
+        in.height = f->height;
+        in.full_range = f->color_range == AVCOL_RANGE_JPEG;
+        in.fit = spec.fit;
+        in.scan = spec.scan;
+        in.color_space = spec.color_space;
+        std::string reason;
+        const auto plan = plan_gpu_conversion(in, fmt, reason);
+        if (!plan) {
+            if (reason != gpu_out_reason) log_info("direct " + spec.path + ": frames converted on the CPU: " + reason);
+            gpu_out_reason = reason;
+            return false;
+        }
+        const std::string key = in.pix_fmt + ":" + std::to_string(in.width) + "x" + std::to_string(in.height);
+        if (!dplan || dplan_key != key) {
+            std::string err;
+            dplan = gpu::DevicePlan::make(*plan, err);
+            dplan_key = dplan ? key : std::string();
+            if (!dplan) {
+                gpu_out_reason = "GPU: " + err;
+                log_warn("direct " + spec.path + ": frames converted on the CPU: " + gpu_out_reason);
+                return false;
+            }
+        }
+        // After the default stream: NVDEC's copy into the surface is enqueued there.
+        if (!stream) stream = std::make_unique<gpu::Stream>(true);
+        if (!stream->ok()) {
+            gpu_out_reason = "no CUDA stream";
+            return false;
+        }
+        gpu_out_reason.clear();
+        return true;
+    }
+
+    // The output frame: kept on the GPU (a GPU graph's CUDA frame, copied out of NVDEC's
+    // surface) or packed to v210.
+    bool emit(const AVFrame* fr, std::uint8_t* v210, std::shared_ptr<gpu::Frame>* gpu_out, std::string& error) {
+        if (gpu_out) gpu_out->reset();
+        if (fr->format != AV_PIX_FMT_CUDA) return frame_to_v210(fr, v210, error);
+        if (!gpu_out || !dplan || !stream) {
+            error = "a CUDA frame without a GPU output";
+            return false;
+        }
+        auto g = gpu::copy_frame(dplan, reinterpret_cast<gpu::DevPtr>(fr->data[0]), fr->linesize[0], reinterpret_cast<gpu::DevPtr>(fr->data[1]),
+                                 fr->linesize[1], *stream, error);
+        if (!g) {
+            gpu_failed("frame copy: " + error);
+            error.clear();
+            return false;
+        }
+        *gpu_out = std::move(g);
+        return true;
     }
 
     static std::string av_error(int r) {
@@ -285,6 +378,8 @@ struct DirectReader::Impl {
             vdec->get_format = pick_format;
             // NVDEC decodes; one thread parses (frame threads would only hold more surfaces).
             vdec->thread_count = 1;
+            // Frames kept on the GPU hold a surface or two longer (the fps filter, the last frame).
+            vdec->extra_hw_frames = 4;
         } else {
             vdec->thread_count = spec.threads;
             vdec->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
@@ -317,6 +412,7 @@ struct DirectReader::Impl {
         log_warn("direct " + spec.path + ": GPU decoding failed (" + gpu_error + "), decoding on the CPU");
         count_hw_fallback();
         gpu_broken = false;
+        if (last) av_frame_unref(last);  // a CUDA frame of the GPU decoder
         return open_video(false, error);
     }
 
@@ -363,6 +459,8 @@ struct DirectReader::Impl {
 };
 
 DirectReader::DirectReader() = default;
+
+std::string DirectReader::gpu_frames_reason() const { return impl_ ? impl_->gpu_out_reason : std::string(); }
 
 const char* DirectReader::decoder() const {
     if (!impl_ || !impl_->vdec) return "none";
@@ -481,7 +579,8 @@ bool DirectReader::open(const DirectSpec& spec, const VideoFormat& format, std::
     return true;
 }
 
-bool DirectReader::read(std::int64_t k, std::uint8_t* v210, float* audio, std::uint64_t audio_start, int audio_count, std::string& error) {
+bool DirectReader::read(std::int64_t k, std::uint8_t* v210, float* audio, std::uint64_t audio_start, int audio_count, std::string& error,
+                        std::shared_ptr<gpu::Frame>* gpu_frame) {
     if (!impl_) {
         error = "reader closed";
         return false;
@@ -495,6 +594,7 @@ bool DirectReader::read(std::int64_t k, std::uint8_t* v210, float* audio, std::u
     auto audio_ready = [&] {
         return !want_audio || audio_eof || (d.audio_pos >= 0 && d.audio_pos + static_cast<std::int64_t>(d.audio.size() / ch) >= audio_end);
     };
+    if (gpu_frame) gpu_frame->reset();
     bool got = d.vindex < 0;
     if (got) fill_v210_black(v210, d.fmt.width, d.fmt.height);
     const AVRational rate = d.out_rate();
@@ -511,8 +611,10 @@ bool DirectReader::read(std::int64_t k, std::uint8_t* v210, float* audio, std::u
             av_frame_unref(d.last);
             av_frame_move_ref(d.last, out);
             if (idx >= k) {
-                got = frame_to_v210(d.last, v210, error);
-                if (!got) failed = true;
+                got = d.emit(d.last, v210, gpu_frame, error);
+                // A GPU failure while copying the frame: decoded again on the CPU (below).
+                if (!got && !d.gpu_broken) failed = true;
+                if (!got) break;
             }
         }
     };
@@ -531,9 +633,9 @@ bool DirectReader::read(std::int64_t k, std::uint8_t* v210, float* audio, std::u
         if (got && audio_ready()) break;
         if (!got && d.flushed) {
             // The end of the file: the last frame is held.
-            if (d.last) got = frame_to_v210(d.last, v210, error);
+            if (d.last) got = d.emit(d.last, v210, gpu_frame, error);
             else fill_v210_black(v210, d.fmt.width, d.fmt.height), got = true;
-            if (!got) failed = true;
+            if (!got && !d.gpu_broken) failed = true;
             continue;
         }
         if (!got && !d.pending.empty()) {

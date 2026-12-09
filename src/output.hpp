@@ -2,6 +2,7 @@
 
 #include "config.hpp"
 #include "decode.hpp"
+#include "gpuflow.hpp"
 #include "ids.hpp"
 #include "media.hpp"
 #include "mxl_io.hpp"
@@ -80,6 +81,14 @@ public:
     const char* decoder() const { return decoder_.load(); }
     std::uint64_t stream_missed() const { return stream_missed_.load(); }
     std::uint64_t ram_bytes() const { return ram_bytes_.load(); }
+    // The video flow's GPU copy (PLAYER_GPU_FLOWS): {"state": "active"|"starting"|"failed"|"off", ...}.
+    nlohmann::json gpu_flow_status() const;
+    // Grains whose picture was converted on the GPU / uploaded from the CPU into the copy, host
+    // grains committed without payload, and GPU frames brought to the CPU (a transition, a burn-in).
+    std::uint64_t gpu_grains_converted() const;
+    std::uint64_t gpu_grains_uploaded() const;
+    std::uint64_t host_grains_skipped() const;
+    std::uint64_t gpu_frames_downloaded() const { return gpu_downloads_.load(); }
 
     std::function<void()> on_change;
 
@@ -209,6 +218,20 @@ private:
 
     MxlFlow video_, audio_, data_, key_;
     bool flows_open_ = false;
+
+    // The video flow's GPU copy (made by reopen; the writer thread fills it, status() reads it).
+    std::atomic<std::shared_ptr<GpuFlowWriter>> gpu_flow_;
+    mutable std::mutex gpu_mu_;
+    std::string gpu_off_reason_;  // gpu_mu_: why the output has no GPU copy
+    // Writer thread: GPU frames brought to the CPU (a picture the CPU composes), the MXL grain
+    // payloads pinned for the copies to and from the GPU.
+    std::unique_ptr<gpu::Stream> gpu_cpu_stream_;
+    gpu::DeviceBuffer gpu_scratch_;
+    std::vector<std::uint8_t> gpu_pics_[2];
+    std::unordered_map<std::uint8_t*, bool> gpu_pinned_;
+    std::atomic<std::uint64_t> gpu_downloads_{0};
+    std::string gpu_last_error_;
+    void unpin_payloads();
 
     struct Sprite {
         std::string id;

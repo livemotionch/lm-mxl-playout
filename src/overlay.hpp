@@ -40,6 +40,9 @@ public:
     // alpha plane or the fill_key key) when there is one. The areas drawn on are appended to
     // `rects` when given; the alpha is drawn on in the same areas.
     void apply(std::uint8_t* v210, const AlphaTarget& alpha, const OverlayFrame& frame, std::vector<DrawnRect>* rects = nullptr);
+    // Whether apply() would draw anything on this frame (a burn-in, a text, a moving box): a
+    // grain converted on the GPU has no overlay, so it is made on the CPU when there is one.
+    static bool draws(const OverlayFrame& frame);
 
 private:
     TextRenderer text_;

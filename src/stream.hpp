@@ -15,6 +15,10 @@
 
 namespace mtp {
 
+namespace gpu {
+struct Frame;
+}
+
 // Decode-ahead for a video that streams from its mezzanine (§7): a thread decodes the frames from
 // the writer's playhead on, up to `preroll` ahead, in play order: frames lo..hi-1, then lo again
 // when `wrap`. The writer takes the frame it shows. An output has two: the clip on air and the next
@@ -23,7 +27,8 @@ class StreamDecoder {
 public:
     struct Frame {
         std::int64_t frame = 0;
-        std::vector<std::uint8_t> v210;
+        std::vector<std::uint8_t> v210;  // empty when the frame is on the GPU
+        std::shared_ptr<gpu::Frame> gpu;  // a frame NVDEC decoded, kept on the GPU (set_gpu)
         std::vector<float> audio;  // the frame's samples, interleaved, `channels` per sample
         int channels = 0;
     };
@@ -36,6 +41,9 @@ public:
     void start();
     void stop();
     void set_format(const VideoFormat& fmt);
+    // The output fills a GPU copy: frames NVDEC decodes stay on the GPU (Frame::gpu) where the
+    // GPU conversion covers the clip. A change reopens the clip at the frame it is at.
+    void set_gpu(bool on) { gpu_ = on; }
 
     // Frame `frame` of the mezzanine `mezz` (`owner` names the loaded media: a new owner starts a
     // new window), or null while it is not decoded yet; then shown() holds the frame shown last.
@@ -67,6 +75,7 @@ private:
     std::atomic<bool> stop_{false};
     std::atomic<int> ahead_{0};
     std::atomic<int> decoder_{0};  // 0 none, 1 cpu, 2 nvdec
+    std::atomic<bool> gpu_{false};
 
     std::mutex mu_;
     std::condition_variable cv_;

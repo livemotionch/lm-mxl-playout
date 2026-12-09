@@ -120,6 +120,19 @@ const RgbaImage& OverlayRenderer::cached(const std::string& key, const std::stri
     return ins->second;
 }
 
+bool OverlayRenderer::draws(const OverlayFrame& frame) {
+    const auto& b = frame.burnin;
+    const bool draw_text = !frame.keyed_still || b.on_keyed_stills;
+    if (draw_text && (b.label || b.timecode || b.utc_clock || b.local_clock || b.frame_counter || b.item || b.flow_id)) return true;
+    if (draw_text)
+        for (const auto& t : b.texts)
+            if (!t.text.empty()) return true;
+    const int nboxes = std::min(2, static_cast<int>(b.boxes.size()));
+    for (int i = 0; i < nboxes; ++i)
+        if (b.boxes[static_cast<std::size_t>(i)].enabled) return true;
+    return false;
+}
+
 void OverlayRenderer::apply(std::uint8_t* v210, const AlphaTarget& alpha, const OverlayFrame& frame, std::vector<DrawnRect>* rects) {
     // On a keyed still the standard burn-ins and text stay off unless on_keyed_stills is set;
     // enabled moving boxes are drawn.

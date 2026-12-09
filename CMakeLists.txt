@@ -141,6 +141,9 @@ set(PLAYER_SOURCES
     src/conform.cpp
     src/decode.cpp
     src/hwdecode.cpp
+    src/gpuconv.cpp
+    src/gpu.cpp
+    src/gpuflow.cpp
     src/direct.cpp
     src/media.cpp
     src/audiomap.cpp
@@ -153,7 +156,40 @@ set(PLAYER_SOURCES
 )
 
 add_library(player_core STATIC ${PLAYER_SOURCES})
-target_include_directories(player_core PUBLIC src ${CMAKE_SOURCE_DIR}/third_party/stb)
+target_include_directories(player_core PUBLIC src ${CMAKE_SOURCE_DIR}/third_party/stb ${CMAKE_SOURCE_DIR}/third_party/mxl-gpu/include)
+
+# The GPU conversion kernel (PLAYER_GPU_FLOWS, src/gpuconv.cu): a fatbin (cubins and PTX) embedded
+# in the binary and loaded through the driver API, so the runtime needs no CUDA toolkit.
+# PLAYER_GPU_FATBIN names one built elsewhere (the image's kernel stage); else nvcc builds it when
+# found. Without either the build has no kernel and the GPU copies stay off (gpu::kernel_built).
+set(PLAYER_GPU_FATBIN "" CACHE FILEPATH "A prebuilt fatbin of src/gpuconv.cu")
+option(PLAYER_GPU_KERNEL "Build the CUDA conversion kernel with nvcc when it is found" ON)
+set(PLAYER_GPU_GENCODE "-gencode=arch=compute_61,code=sm_61;-gencode=arch=compute_75,code=sm_75;-gencode=arch=compute_86,code=sm_86;-gencode=arch=compute_89,code=[sm_89,compute_89]"
+    CACHE STRING "nvcc -gencode options of the conversion kernel")
+set(_gpu_fatbin "${PLAYER_GPU_FATBIN}")
+if(NOT _gpu_fatbin AND PLAYER_GPU_KERNEL)
+    find_program(PLAYER_NVCC nvcc HINTS /usr/local/cuda/bin)
+    if(PLAYER_NVCC)
+        set(_gpu_fatbin ${CMAKE_BINARY_DIR}/gpuconv.fatbin)
+        add_custom_command(OUTPUT ${_gpu_fatbin}
+            COMMAND ${PLAYER_NVCC} -fatbin -O3 ${PLAYER_GPU_GENCODE} -o ${_gpu_fatbin} ${CMAKE_SOURCE_DIR}/src/gpuconv.cu
+            DEPENDS ${CMAKE_SOURCE_DIR}/src/gpuconv.cu ${CMAKE_SOURCE_DIR}/src/gpuconv_math.h
+            COMMAND_EXPAND_LISTS VERBATIM)
+    endif()
+endif()
+if(_gpu_fatbin)
+    set(_gpu_header ${CMAKE_BINARY_DIR}/gen/gpuconv_fatbin.h)
+    add_custom_command(OUTPUT ${_gpu_header}
+        COMMAND ${CMAKE_COMMAND} -DIN=${_gpu_fatbin} -DOUT=${_gpu_header} -P ${CMAKE_SOURCE_DIR}/cmake/embed_fatbin.cmake
+        DEPENDS ${_gpu_fatbin} ${CMAKE_SOURCE_DIR}/cmake/embed_fatbin.cmake)
+    add_custom_target(player_gpu_kernel DEPENDS ${_gpu_header})
+    add_dependencies(player_core player_gpu_kernel)
+    target_include_directories(player_core PRIVATE ${CMAKE_BINARY_DIR}/gen)
+    target_compile_definitions(player_core PRIVATE PLAYER_GPU_KERNEL=1)
+    message(STATUS "GPU conversion kernel: ${_gpu_fatbin}")
+else()
+    message(STATUS "GPU conversion kernel: none (no nvcc, no PLAYER_GPU_FATBIN): GPU copies of flows off")
+endif()
 target_link_libraries(player_core
     PUBLIC
         PkgConfig::AV
@@ -172,7 +208,7 @@ target_link_libraries(lm-mxl-playout PRIVATE player_core)
 target_compile_options(lm-mxl-playout PRIVATE -Wall -Wextra)
 
 if(PLAYER_BUILD_TESTS)
-    add_executable(player_tests tests/test_player.cpp tests/test_playout.cpp tests/test_direct.cpp tests/test_hwdecode.cpp)
+    add_executable(player_tests tests/test_player.cpp tests/test_playout.cpp tests/test_direct.cpp tests/test_hwdecode.cpp tests/test_gpuconv.cpp)
     target_include_directories(player_tests PRIVATE third_party/doctest)
     target_link_libraries(player_tests PRIVATE player_core)
     target_compile_definitions(player_tests PRIVATE MTP_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
@@ -183,6 +219,12 @@ if(PLAYER_BUILD_TESTS)
     # Lab tool: CPU time of a clip decoded as it plays, per PLAYER_HW_DECODE mode.
     add_executable(player_decode_bench tests/tools/decode_bench.cpp)
     target_link_libraries(player_decode_bench PRIVATE player_core)
+    # Lab tool: a clip through NVDEC, the GPU conversion against the CPU path's v210, frame by frame.
+    add_executable(player_gpu_check tests/tools/gpu_check.cpp)
+    target_link_libraries(player_gpu_check PRIVATE player_core)
+    # Lab tool: a core reader of a flow's host grains (valid, invalid, missed): PLAYER_GPU_FLOWS_HOST.
+    add_executable(player_host_reader tests/tools/host_reader.cpp)
+    target_link_libraries(player_host_reader PRIVATE mxl::mxl)
 endif()
 
 install(TARGETS lm-mxl-playout RUNTIME DESTINATION bin)

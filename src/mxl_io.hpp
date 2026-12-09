@@ -58,7 +58,11 @@ public:
     // Opens grain `index` to be written in place: returns its payload and size, or nullptr.
     // commit_grain() must follow.
     std::uint8_t* open_grain(std::uint64_t index, std::size_t& size);
-    bool commit_grain();
+    // `invalid`: committed without its payload (MXL_GRAIN_FLAG_INVALID), with index and timing: a
+    // grain whose picture is only in the flow's GPU copy (PLAYER_GPU_FLOWS_HOST=on-demand).
+    bool commit_grain(bool invalid = false);
+    // Bytes of one grain's payload (a grain opened and cancelled); 0 when the flow is not open.
+    std::size_t grain_size(Rational rate);
 
     std::uint64_t current_index(Rational rate) const;
 

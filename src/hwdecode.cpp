@@ -1,6 +1,7 @@
 #include "hwdecode.hpp"
 
 extern "C" {
+#include <libavutil/dict.h>
 #include <libavutil/error.h>
 #include <libavutil/hwcontext.h>
 }
@@ -133,7 +134,12 @@ AVBufferRef* cuda_device_ref(std::string& error) {
             error = device_error;
             return nullptr;
         }
-        const int r = av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_CUDA, nullptr, nullptr, 0);
+        // The device's primary context: the GPU copies of flows (gpu.cpp, libmxl-gpu) use it too,
+        // so NVDEC's frames, the conversion kernel and the copies' memory share one context.
+        AVDictionary* opts = nullptr;
+        av_dict_set(&opts, "primary_ctx", "1", 0);
+        const int r = av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_CUDA, nullptr, opts, 0);
+        av_dict_free(&opts);
         if (r < 0) {
             char buf[AV_ERROR_MAX_STRING_SIZE] = {};
             av_strerror(r, buf, sizeof(buf));

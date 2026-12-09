@@ -161,6 +161,17 @@ struct App::Impl {
     void load_state();
     void refresh_nmos();
     json metrics() const;
+    // PLAYER_GPU_FLOWS=auto and the GPU path can run (CUDA, the kernel, libmxl-gpu); why not.
+    bool gpu_flows_available() const {
+        std::string why;
+        return cfg.gpu_flows != "off" && gpu::init(why) && mxl_gpu_available(why);
+    }
+    std::string gpu_flows_reason() const {
+        if (cfg.gpu_flows == "off") return "PLAYER_GPU_FLOWS=off";
+        std::string why;
+        if (!gpu::init(why) || !mxl_gpu_available(why)) return why;
+        return "";
+    }
     void handle(const HttpRequest& req, HttpResponse& res);
     // Playout (POST /api/v1/outputs/{n}/playout).
     bool clip_spec(const json& j, const VideoFormat& fmt, EndAction default_end, double default_hold_s, ClipSpec& out, std::string& error);
@@ -287,6 +298,27 @@ void App::Impl::refresh_nmos() {
     nmos.update(m);
 }
 
+// The GPU copies of the outputs' video flows (PLAYER_GPU_FLOWS).
+static void gpu_flow_metric_help(std::ostream& os) {
+    os << "# HELP mxl_test_player_gpu_flow_info The output's video flow GPU copy: active, starting, failed or off\n";
+    os << "# TYPE mxl_test_player_gpu_flow_info gauge\n";
+    os << "# HELP mxl_test_player_gpu_copy_grains_total Grains committed to the GPU copy, by how the picture got there\n";
+    os << "# TYPE mxl_test_player_gpu_copy_grains_total counter\n";
+    os << "# HELP mxl_test_player_host_grains_skipped_total Host grains committed without payload (invalid): the picture only on the GPU\n";
+    os << "# TYPE mxl_test_player_host_grains_skipped_total counter\n";
+    os << "# HELP mxl_test_player_gpu_frames_downloaded_total GPU-decoded frames brought to the CPU (a transition, a burn-in, no copy)\n";
+    os << "# TYPE mxl_test_player_gpu_frames_downloaded_total counter\n";
+}
+
+static void gpu_flow_metrics(std::ostream& os, const Output& o) {
+    const auto idx = std::to_string(o.index());
+    os << "mxl_test_player_gpu_flow_info{output=\"" << idx << "\",state=\"" << o.gpu_flow_status().value("state", "off") << "\"} 1\n";
+    os << "mxl_test_player_gpu_copy_grains_total{output=\"" << idx << "\",picture=\"converted\"} " << o.gpu_grains_converted() << "\n";
+    os << "mxl_test_player_gpu_copy_grains_total{output=\"" << idx << "\",picture=\"uploaded\"} " << o.gpu_grains_uploaded() << "\n";
+    os << "mxl_test_player_host_grains_skipped_total{output=\"" << idx << "\"} " << o.host_grains_skipped() << "\n";
+    os << "mxl_test_player_gpu_frames_downloaded_total{output=\"" << idx << "\"} " << o.gpu_frames_downloaded() << "\n";
+}
+
 json App::Impl::metrics() const {
     std::ostringstream os;
     os << "# HELP mxl_test_player_output_state Transport state 0=stop 1=play 2=pause\n";
@@ -301,6 +333,7 @@ json App::Impl::metrics() const {
     os << "# TYPE mxl_test_player_library_bytes gauge\n";
     os << "# TYPE mxl_test_player_upload_bytes_total counter\n";
     os << "# TYPE mxl_test_player_conversion_jobs gauge\n";
+    gpu_flow_metric_help(os);
     std::uint64_t uploads = 0;
     for (auto& o : outputs) {
         const auto st = o->status();
@@ -314,6 +347,7 @@ json App::Impl::metrics() const {
         os << "mxl_test_player_decode_ahead_frames{output=\"" << idx << "\"} " << o->ahead() << "\n";
         os << "mxl_test_player_stream_missed_total{output=\"" << idx << "\"} " << o->stream_missed() << "\n";
         os << "mxl_test_player_ram_clip_bytes{output=\"" << idx << "\"} " << o->ram_bytes() << "\n";
+        gpu_flow_metrics(os, *o);
         os << "mxl_test_player_source_info{output=\"" << idx << "\",source=\"" << st["source"].value("type", "") << "\",item=\""
            << st.value("item", "") << "\"} 1\n";
     }
@@ -555,6 +589,7 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
         os << "# TYPE mxl_test_player_hw_decode_fallbacks_total counter\n";
         os << "# HELP mxl_test_player_hw_decode_gpu_opens_total Clips opened on the GPU (NVDEC)\n";
         os << "# TYPE mxl_test_player_hw_decode_gpu_opens_total counter\n";
+        gpu_flow_metric_help(os);
         os << "mxl_test_player_hw_decode_fallbacks_total " << hw_decode_fallbacks() << "\n";
         os << "mxl_test_player_hw_decode_gpu_opens_total " << hw_decode_gpu_opens() << "\n";
         for (auto& o : outputs) {
@@ -569,6 +604,7 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
             os << "mxl_test_player_decoder_info{output=\"" << o->index() << "\",decoder=\"" << o->decoder() << "\"} 1\n";
             os << "mxl_test_player_stream_missed_total{output=\"" << o->index() << "\"} " << o->stream_missed() << "\n";
             os << "mxl_test_player_ram_clip_bytes{output=\"" << o->index() << "\"} " << o->ram_bytes() << "\n";
+            gpu_flow_metrics(os, *o);
             os << "mxl_test_player_source_info{output=\"" << o->index() << "\",source=\"" << st["source"].value("type", "pattern") << "\"} 1\n";
         }
         os << "# TYPE mxl_test_player_ram_budget_used_bytes gauge\nmxl_test_player_ram_budget_used_bytes " << library.ram_used() << "\n";
@@ -662,7 +698,12 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
                       {"audio_channels", cfg.audio_channels},
                       {"hw_decode", cfg.hw_decode},
                       {"hw_decode_gpu_opens", hw_decode_gpu_opens()},
-                      {"hw_decode_fallbacks", hw_decode_fallbacks()}});
+                      {"hw_decode_fallbacks", hw_decode_fallbacks()},
+                      {"gpu_flows", cfg.gpu_flows},
+                      {"gpu_flows_host", cfg.gpu_flows_host},
+                      {"gpu_flows_available", gpu_flows_available()},
+                      {"gpu_flows_reason", gpu_flows_reason()},
+                      {"gpu_device_bytes", gpu::device_bytes()}});
             return;
         }
         if (path == "/api/v1/config" && req.method == "GET") {

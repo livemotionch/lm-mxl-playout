@@ -4,6 +4,7 @@
 #include "audio.hpp"
 #include "decode.hpp"
 #include "direct.hpp"
+#include "gpu.hpp"
 #include "overlay.hpp"
 #include "pattern.hpp"
 #include "motion.hpp"
@@ -53,6 +54,9 @@ struct GrainTarget {
         }
         return flow->commit_grain();
     }
+    // The payload is left as it is: the picture is only in the flow's GPU copy (or was written
+    // there by a download), `invalid` when it is not in the payload.
+    bool commit_as_is(bool invalid) { return flow->commit_grain(invalid); }
 };
 
 // What one plane of a grain slot holds under the overlay: the still source (by token; null when
@@ -552,7 +556,16 @@ void Output::loader_main() {
     }
 }
 
+void Output::unpin_payloads() {
+    for (auto& [p, ok] : gpu_pinned_)
+        if (ok) gpu::host_unregister(p);
+    gpu_pinned_.clear();
+}
+
 void Output::reopen(const OutputConfig& cfg, const VideoFormat& fmt) {
+    // The GPU copy goes first (its native lock), and the pinned payloads before their mappings.
+    gpu_flow_.store(nullptr);
+    unpin_payloads();
     if (flows_open_) {
         video_.close(mxl_);
         audio_.close(mxl_);
@@ -571,6 +584,55 @@ void Output::reopen(const OutputConfig& cfg, const VideoFormat& fmt) {
     } catch (const std::exception& ex) {
         log_error(std::string("flow open failed: ") + ex.what());
     }
+    // The video flow's GPU copy (PLAYER_GPU_FLOWS=auto): the output is its native writer.
+    std::string why;
+    const auto mode = parse_gpu_flows(library_.gpu_flows()).value_or(GpuFlows::Auto);
+    if (mode == GpuFlows::Off) why = "PLAYER_GPU_FLOWS=off";
+    else if (!flows_open_) why = "the flows are not open";
+    else if (fmt.interlaced()) why = "an interlaced format (its grains are fields)";
+    else if (!gpu::init(why)) {
+    } else if (!mxl_gpu_available(why)) {
+    } else {
+        GpuFlowWriter::Options o;
+        o.domain = mxl_.domain_dir();
+        o.flow_id = video_.id();
+        o.grain_size = video_.grain_size(fmt.grain_rate());
+        o.slots = 16;
+        o.host = parse_gpu_flows_host(library_.gpu_flows_host()).value_or(GpuFlowsHost::OnDemand);
+        o.mxl_instance = mxl_.instance();
+        if (!o.grain_size) why = "the video flow's grain size is not known";
+        else gpu_flow_.store(std::make_shared<GpuFlowWriter>(std::move(o)));
+    }
+    {
+        std::lock_guard lock(gpu_mu_);
+        if (why != gpu_off_reason_ && !why.empty()) log_info("output " + std::to_string(index_) + ": no GPU copy of the video flow: " + why);
+        gpu_off_reason_ = why;
+    }
+}
+
+nlohmann::json Output::gpu_flow_status() const {
+    if (auto g = gpu_flow_.load()) {
+        auto j = g->status();
+        j["frames_downloaded"] = gpu_downloads_.load();
+        return j;
+    }
+    std::lock_guard lock(gpu_mu_);
+    return nlohmann::json{{"state", "off"}, {"reason", gpu_off_reason_}, {"frames_downloaded", gpu_downloads_.load()}};
+}
+
+std::uint64_t Output::gpu_grains_converted() const {
+    auto g = gpu_flow_.load();
+    return g ? g->grains_converted() : 0;
+}
+
+std::uint64_t Output::gpu_grains_uploaded() const {
+    auto g = gpu_flow_.load();
+    return g ? g->grains_uploaded() : 0;
+}
+
+std::uint64_t Output::host_grains_skipped() const {
+    auto g = gpu_flow_.load();
+    return g ? g->host_skipped() : 0;
 }
 
 // Loads the media of one playout layer that wants it (the program first, then the incoming clip,
@@ -955,6 +1017,41 @@ void Output::writer_main() {
             video_grain.open(video_, idx, full_bytes + a10_bytes);
             if (video_grain.direct) fill = video_grain.payload;
         }
+        // The video flow's GPU copy: this grain's slot, else (starting, growing, failed) the grain
+        // is host only. The streams keep NVDEC's frames on the GPU while the copy is filled.
+        const auto gpu_flow = gpu_flow_.load();
+        gpu::DevPtr gpu_slot = 0;
+        const bool gpu_on = gpu_flow && video_grain.direct && gpu_flow->begin(idx, gpu_slot);
+        for (auto& d : decoders_) d->set_gpu(gpu_flow && gpu_flow->active());
+        // The picture of a grain that is one clip decoded on the GPU: converted into the slot at
+        // the commit (nothing of it on the CPU). Only without an overlay: burn-ins are drawn on the CPU.
+        const gpu::Frame* gpu_pic = nullptr;
+        bool overlay_draws = false;
+        {
+            OverlayFrame probe;
+            probe.burnin = cfg.burnin;
+            overlay_draws = OverlayRenderer::draws(probe);
+        }
+        auto gpu_fits = [&](const gpu::Frame& f) { return f.plan && f.plan->plan.out_w == fmt.width && f.plan->plan.out_h == fmt.height; };
+        // A frame on the GPU that the CPU needs (a transition, a burn-in, no GPU copy this grain):
+        // converted into a scratch buffer and downloaded. Null when the GPU fails (then black).
+        auto gpu_to_host = [&](const gpu::Frame& f, int which) -> const std::uint8_t* {
+            std::string err;
+            if (!gpu_cpu_stream_) gpu_cpu_stream_ = std::make_unique<gpu::Stream>();
+            if (gpu_scratch_.size() != full_bytes) gpu_scratch_ = gpu::DeviceBuffer::allocate(full_bytes, err);
+            auto& host = gpu_pics_[which];
+            host.resize(full_bytes);
+            const bool ok = gpu_scratch_ && gpu_cpu_stream_->ok() &&
+                            gpu::convert(f, gpu_scratch_.ptr(), v210_line_stride(fmt.width), *gpu_cpu_stream_, err) &&
+                            gpu::download(host.data(), gpu_scratch_.ptr(), full_bytes, *gpu_cpu_stream_, err) && gpu_cpu_stream_->sync(err);
+            if (!ok) {
+                if (err != gpu_last_error_) log_error("output " + std::to_string(index_) + ": a GPU frame could not be brought to the CPU: " + err);
+                gpu_last_error_ = err;
+                return nullptr;
+            }
+            ++gpu_downloads_;
+            return host.data();
+        };
         // The fill_key key; v210a carries its alpha plane after the fill instead. The idle key
         // frame is packed once.
         const int key_y = cfg.idle_key == IdleKey::Transparent ? cfg.key_min : cfg.key_max;
@@ -1020,6 +1117,7 @@ void Output::writer_main() {
             bool alpha_item = false;  // an item with alpha (a still or an animation)
             std::shared_ptr<const void> token;  // set for still sources (not copied again into a slot that holds them)
             const StreamDecoder::Frame* streamed = nullptr;
+            const gpu::Frame* gpu = nullptr;  // the picture is on the GPU (fill is null)
         };
         auto window = [](const Media& m, const ClipSpec& spec, std::int64_t& lo, std::int64_t& hi) {
             lo = std::clamp<std::int64_t>(spec.in, 0, std::max<std::int64_t>(0, m.frames - 1));
@@ -1063,12 +1161,15 @@ void Output::writer_main() {
                 window(*m, l.spec, lo, hi);
                 auto& dec = *decoders_[l.decoder];
                 const auto* sf = dec.take(m, m->mezz, std::clamp<std::int64_t>(frame, 0, m->frames - 1), lo, hi, l.spec.end == EndAction::Loop);
-                if (sf && sf->v210.size() == full_bytes) {
-                    p.fill = sf->v210.data();
+                if (sf && (sf->gpu ? gpu_fits(*sf->gpu) : sf->v210.size() == full_bytes)) {
+                    if (sf->gpu) p.gpu = sf->gpu.get();
+                    else p.fill = sf->v210.data();
                     p.streamed = sf;
                 } else {
                     if (rolling) ++stream_missed_;
-                    if (dec.shown().v210.size() == full_bytes) p.fill = dec.shown().v210.data();
+                    const auto& sh = dec.shown();
+                    if (sh.gpu && gpu_fits(*sh.gpu)) p.gpu = sh.gpu.get();
+                    else if (sh.v210.size() == full_bytes) p.fill = sh.v210.data();
                 }
             }
             return p;
@@ -1096,6 +1197,14 @@ void Output::writer_main() {
             }
             if (pf.a.layer) pic_a = layer_pic(shown_a, pf.a.frame, pf.a.rolling);
             if (pf.b.layer) pic_b = layer_pic(shown_b, pf.b.frame, pf.b.rolling);
+            // One clip on air, decoded on the GPU, no overlay: converted into the GPU copy's slot.
+            // Anything else the CPU makes, with the GPU's frames brought to it.
+            if (gpu_on && !idle && !pf.transition && pic_a.gpu && !pic_a.token && !pic_a.alpha && !overlay_draws) {
+                gpu_pic = pic_a.gpu;
+            } else {
+                if (pic_a.gpu) pic_a.fill = gpu_to_host(*pic_a.gpu, 0);
+                if (pic_b.gpu) pic_b.fill = gpu_to_host(*pic_b.gpu, 1);
+            }
             if (shown_a.media) item_name = shown_a.media->name;
             else if (pf.a.layer) item_name = shown_a.spec.name;
             ahead_ = shown_a.decoder >= 0 ? decoders_[shown_a.decoder]->ahead() : 0;
@@ -1105,7 +1214,9 @@ void Output::writer_main() {
             fill_src = black_frame(fmt.width, fmt.height);
         } else if (playout_mode && !pf.transition) {
             // One clip on air.
-            if (!pic_a.fill) {
+            if (gpu_pic) {
+                // Converted on the GPU at the commit.
+            } else if (!pic_a.fill) {
                 fill_src = black_frame(fmt.width, fmt.height);
                 // An item with alpha that is loading is transparent: a keyer must not show black.
                 if (pic_a.alpha_item) transparent_key();
@@ -1215,13 +1326,21 @@ void Output::writer_main() {
             auto& dec = *decoders_[0];
             streamed = dec.take(media, media->mezz, std::clamp<std::int64_t>(media_frame, 0, media->frames - 1), 0, media->frames, loop);
             ahead_ = dec.ahead();
-            if (streamed && streamed->v210.size() == full_bytes) {
-                std::memcpy(fill, streamed->v210.data(), full_bytes);
-            } else {
+            const StreamDecoder::Frame* f = streamed;
+            if (!(f && (f->gpu ? gpu_fits(*f->gpu) : f->v210.size() == full_bytes))) {
                 streamed = nullptr;
                 ++stream_missed_;
-                if (dec.shown().v210.size() == full_bytes) std::memcpy(fill, dec.shown().v210.data(), full_bytes);
+                f = &dec.shown();
+            }
+            if (f->gpu && gpu_fits(*f->gpu) && gpu_on && !overlay_draws) {
+                gpu_pic = f->gpu.get();  // converted into the GPU copy's slot at the commit
+            } else if (f->gpu && gpu_fits(*f->gpu)) {
+                if (const auto* h = gpu_to_host(*f->gpu, 0)) std::memcpy(fill, h, full_bytes);
                 else fill_src = black_frame(fmt.width, fmt.height);
+            } else if (f->v210.size() == full_bytes) {
+                std::memcpy(fill, f->v210.data(), full_bytes);
+            } else {
+                fill_src = black_frame(fmt.width, fmt.height);
             }
             item_name = media->name;
         } else {
@@ -1311,10 +1430,45 @@ void Output::writer_main() {
         // A thumbnail frame is published every 5th grain; rendered in place, it is copied out
         // of the grain only when thumbnail() asked for one.
         const bool publish_thumb = (idx % 5) == 0 && (!video_grain.direct || thumb_wanted_.exchange(false));
-        if (publish_thumb && video_grain.direct) std::memcpy(full.data(), fill, full_bytes);
+        if (publish_thumb && video_grain.direct && !gpu_pic) std::memcpy(full.data(), fill, full_bytes);
 
         bool late = false;
-        if (video_grain.opened()) {
+        if (gpu_on) {
+            // The GPU copy's slot: the clip's frame converted on the GPU, or what the CPU made
+            // uploaded; committed once the GPU finished. The host grain then carries the picture
+            // when it was made on the CPU, or when someone reads the host grains (a download of
+            // the slot), else it is committed without payload, flagged invalid.
+            auto& st = gpu_flow->stream();
+            std::string gerr;
+            auto pin = [&](std::uint8_t* p, std::size_t n) {
+                if (!gpu_pinned_.count(p)) gpu_pinned_[p] = gpu::host_register(p, (n + 4095) & ~std::size_t{4095});
+            };
+            bool host = true;
+            bool ok;
+            pin(video_grain.payload, video_grain.size);
+            if (gpu_pic) {
+                host = gpu_flow->host_wanted();
+                ok = gpu::convert(*gpu_pic, gpu_slot, v210_line_stride(fmt.width), st, gerr);
+                if (ok && a10) ok = gpu::upload(gpu_slot + full_bytes, a10, a10_bytes, st, gerr);
+                if (ok && host) ok = gpu::download(video_grain.payload, gpu_slot, full_bytes, st, gerr);
+                if (ok && publish_thumb) ok = gpu::download(full.data(), gpu_slot, full_bytes, st, gerr);
+            } else {
+                ok = gpu::upload(gpu_slot, video_grain.payload, full_bytes + a10_bytes, st, gerr);
+            }
+            if (ok) ok = st.sync(gerr);
+            if (ok) {
+                gpu_flow->commit(idx, gpu_pic != nullptr, host);
+            } else {
+                gpu_flow->abort(gerr);
+                if (gpu_pic) {
+                    // The picture was on the GPU only: black in the host grain, this once.
+                    fill_v210_black(video_grain.payload, fmt.width, fmt.height);
+                    if (publish_thumb) std::memcpy(full.data(), video_grain.payload, full_bytes);
+                    host = true;
+                }
+            }
+            late = !video_grain.commit_as_is(!host);
+        } else if (video_grain.opened()) {
             late = !video_grain.commit(full.data(), full_bytes, a10, a10_bytes);
         } else if (write_v && flows_open_ && !inter && !v210a) {
             late = !video_.write_video(idx, full.data(), full_bytes); // the grain did not open: fails the same way
@@ -1477,6 +1631,8 @@ void Output::writer_main() {
             }
         }
     }
+    gpu_flow_.store(nullptr);
+    unpin_payloads();
     if (flows_open_) {
         video_.close(mxl_);
         audio_.close(mxl_);
@@ -1530,6 +1686,7 @@ nlohmann::json Output::status() const {
                           {"loops", loops_.load()},
                           {"decode_ahead", ahead_.load()},
                           {"decoder", decoder_.load()},
+                          {"gpu_flow", gpu_flow_status()},
                           {"stream_missed", stream_missed_.load()},
                           {"ram_bytes", ram_bytes_.load()},
                           {"progress", progress},

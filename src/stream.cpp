@@ -128,6 +128,7 @@ void StreamDecoder::main() {
     bool is_direct = false;
     std::string open_path;
     std::string open_format;  // a direct reader conforms to one format: another one reopens it
+    bool open_gpu = false;    // ... and keeps its frames on the GPU or not
     std::string last_error;
     Frame next;
     while (!stop_) {
@@ -182,12 +183,14 @@ void StreamDecoder::main() {
             k = lo + (k - lo) % std::max<std::int64_t>(1, hi - lo);
         }
         std::string err;
-        if (open_path != mezz || open_format != fmt.name) {
+        const bool gpu = gpu_.load();
+        if (open_path != mezz || open_format != fmt.name || (is_direct && open_gpu != gpu)) {
             open_path.clear();
             reader.close();
             direct.close();
             DirectSpec spec;
             is_direct = DirectSpec::parse(mezz, spec);
+            spec.gpu_frames = gpu;
             const bool opened = is_direct ? direct.open(spec, fmt, err)
                                           : reader.open(mezz, err) && reader.width() == fmt.width && reader.height() == fmt.height;
             if (!opened) {
@@ -201,6 +204,7 @@ void StreamDecoder::main() {
             }
             open_path = mezz;
             open_format = fmt.name;
+            open_gpu = gpu;
         }
         const std::uint64_t a0 = samples_until_grain(static_cast<std::uint64_t>(k), fmt.frame_rate);
         const int count = static_cast<int>(samples_in_grain(static_cast<std::uint64_t>(k), fmt.frame_rate));
@@ -209,7 +213,8 @@ void StreamDecoder::main() {
         next.v210.resize(v210_size(fmt.width, fmt.height));
         next.audio.assign(static_cast<std::size_t>(count) * static_cast<std::size_t>(std::max(0, next.channels)), 0.f);
         float* audio = next.channels > 0 ? next.audio.data() : nullptr;
-        const bool read = is_direct ? direct.read(k, next.v210.data(), audio, a0, count, err) : reader.read(k, next.v210.data(), audio, a0, count, err);
+        const bool read = is_direct ? direct.read(k, next.v210.data(), audio, a0, count, err, gpu ? &next.gpu : nullptr)
+                                    : reader.read(k, next.v210.data(), audio, a0, count, err);
         if (!read) {
             if (err != last_error) log_error("output " + std::to_string(output_) + ": stream frame " + std::to_string(k) + ": " + err);
             last_error = err;
@@ -217,6 +222,12 @@ void StreamDecoder::main() {
             continue;
         }
         last_error.clear();
+        // A frame on the GPU needs no host buffer: it goes back to the pool.
+        if (next.gpu) {
+            std::lock_guard lock(mu_);
+            if (pool_.size() < 4) pool_.push_back(std::move(next.v210));
+            next.v210 = {};
+        }
         // A direct clip can fall back from the GPU to the CPU while it plays.
         decoder_ = is_direct ? (std::string_view(direct.decoder()) == "nvdec" ? 2 : std::string_view(direct.decoder()) == "cpu" ? 1 : 0) : 1;
         std::lock_guard lock(mu_);

@@ -299,6 +299,38 @@ is kept (configurable retention) so changing the platform format later is possib
   (from RAM, a still, nothing). ProRes mezzanines, stills and animations decode on the
   CPU. The container needs the GPU (`--gpus all`) and
   `NVIDIA_DRIVER_CAPABILITIES=compute,video,utility` (set in the image).
+- **GPU copies of the video flows** (2.2.0, `PLAYER_GPU_FLOWS=auto`, the default; mxl-gpu 0.2,
+  its docs/protocol.md): each output of a progressive format is the native writer
+  (`MXL_GPU_WRITER_NATIVE`) of its video flow's GPU copy on device 0, a ring of 16 slots
+  (CUDA VMM through libmxl-gpu, which the playout loads at run time) made on a thread of its own
+  when the flows open; a reader that asks for more slots (`{"slots": N}`, at most 64) gets a new
+  ring (a new generation) within a second. Per grain the writer begins the slot, writes it,
+  waits for the GPU and commits it, then commits the host grain:
+  - **a clip on air that NVDEC decodes, without a transition or a burn-in**: its frames stay on
+    the GPU. The decode-ahead keeps NVDEC's frames (copied out of the decoder's surfaces; the
+    filter graph only picks them in time, `fps`) and the writer converts the frame to v210 with
+    a CUDA kernel straight into the slot: the conform filters' scaling (libswscale's bicubic,
+    with its filter tables computed as libswscale does), letterbox or crop (the pad filter's
+    black, 64/514/514), the 4:2:0 to 4:2:2 chroma, and the v210 packing, the same integers as
+    the CPU path. Covered: NVDEC's NV12, P010 and P016 surfaces of a progressive source with
+    BT.709 (or untagged) limited-range colours, `fit` and `fill` at any size, `center` at the
+    output's size. Anything else (an interlaced source, BT.601 colours, full range, 4:4:4) is
+    downloaded and conformed on the CPU as before. The host grain is a download of the slot
+    while it is wanted (`PLAYER_GPU_FLOWS_HOST`), else committed without payload, flagged
+    `MXL_GRAIN_FLAG_INVALID` (index and timing kept).
+  - **any other grain** (black, stills, patterns, animations, RAM clips, mezzanines, clips
+    decoded on the CPU, transitions, burn-ins): made on the CPU into the host grain as before,
+    then uploaded into the slot; the host grain is always valid. A frame on the GPU that the
+    CPU needs (a mix, a burn-in) is converted into a scratch buffer and downloaded.
+  `PLAYER_GPU_FLOWS_HOST=on-demand` (default): the host grains of a converted picture are
+  written while a core MXL reader read the flow within 1 s (its `lastReadTime`) or a GPU reader
+  that fell back holds `${domain}/.mxl-gpu/${flow}/host` (protocol §6; checked in the playout, as
+  it links MXL statically); `always`: always. A GPU error stops the copy (the grains are host
+  only, readers fall back) and logs an `ERROR`. While the copy is starting or growing, grains
+  are host only. Interlaced formats (field grains) and `PLAYER_GPU_FLOWS=off` have no copy.
+  Output status `gpu_flow`: `state` (`active`, `starting`, `failed`, `off`), `reason`, `slots`,
+  `generation`, `host`, `host_wanted`, `gpu_readers`, `grains_converted`, `grains_uploaded`,
+  `host_written`, `host_skipped`, `grows`, `frames_downloaded`.
 - Storage layout under `PLAYER_LIBRARY_DIR` (default `/data/library`): one
   directory per item with `original.*`, `mezz-<format>.mov` or `frame-<format>.v210`,
   `thumb.jpg`, `item.json`, and `index.json` (all items, in library order).
@@ -525,6 +557,8 @@ Configuration (env > file > default; invalid exits 78):
 | `PLAYER_PREROLL_FRAMES` | 25 |
 | `PLAYER_DECODE_THREADS` | 4 (decoder and filter threads of a clip that plays as uploaded) |
 | `PLAYER_HW_DECODE` | `auto` (2.2.0; `auto`, `cuda` or `off`, §6.3) |
+| `PLAYER_GPU_FLOWS` | `auto` (2.2.0; `auto` or `off`: GPU copies of the video flows, §6.3) |
+| `PLAYER_GPU_FLOWS_HOST` | `on-demand` (2.2.0; `on-demand` or `always`: host grains of a picture converted on the GPU) |
 | `CONFIG_DIR` | `/config` (state, presets and playlists live here) |
 | `PLAYER_CONFIG` | `<CONFIG_DIR>/player.json` (alias; `--config` wins) |
 | `PLAYER_STATE` | `<CONFIG_DIR>/state.json` (alias of the state file path) |
@@ -555,7 +589,10 @@ Metrics (prefix `mxl_test_player_`): `output_state`, `grains_written_total`,
 `stream_missed_total` (1.3.3, grains of a streamed video whose frame was not decoded in time),
 `ram_clip_bytes`, `ram_budget_used_bytes` (1.3.0, the process-wide budget), `decoder_info` (2.2.0, info
 gauge per output: `decoder` = `nvdec`, `cpu` or `none`), `hw_decode_gpu_opens_total` and
-`hw_decode_fallbacks_total` (2.2.0, clips opened on the GPU, and GPU decodes that went on on the CPU), `conversion_jobs` (by state), `conversion_duration_seconds`
+`hw_decode_fallbacks_total` (2.2.0, clips opened on the GPU, and GPU decodes that went on on the CPU), `gpu_flow_info`
+(2.2.0, info gauge per output: `state`), `gpu_copy_grains_total` (per output and `picture` = `converted` on the GPU or
+`uploaded` from the CPU), `host_grains_skipped_total` (host grains committed without payload), `gpu_frames_downloaded_total`
+(GPU frames brought to the CPU), `conversion_jobs` (by state), `conversion_duration_seconds`
 (histogram), `library_items`, `library_bytes`, `upload_bytes_total`.
 Grafana dashboard in `deploy/grafana/`.
 

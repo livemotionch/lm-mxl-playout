@@ -114,6 +114,10 @@ struct Config {
     int decode_threads = 4;
     // PLAYER_HW_DECODE: auto, cuda or off (hwdecode.hpp), normalised to one of those.
     std::string hw_decode = "auto";
+    // PLAYER_GPU_FLOWS: auto or off (gpuflow.hpp): each output fills its video flow's GPU copy.
+    std::string gpu_flows = "auto";
+    // PLAYER_GPU_FLOWS_HOST: on-demand or always: the host grains of a GPU-converted picture.
+    std::string gpu_flows_host = "on-demand";
     double loudness_target_lufs = -23;  // PLAYER_LOUDNESS_TARGET: a clip's automatic level
     // PLAYER_LOUDNESS_CHANNELS: the output channels a clip's loudness is measured on (its programme),
     // after its audio map.

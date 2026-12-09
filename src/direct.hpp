@@ -3,10 +3,15 @@
 #include "format.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace mtp {
+
+namespace gpu {
+struct Frame;
+}
 
 // Direct play: an uploaded file plays as it is, without a conversion. A video (any container and
 // codec FFmpeg reads, also audio only) is decoded while it plays, and conformed to the output
@@ -19,6 +24,9 @@ struct DirectSpec {
     std::string color_space;           // of the source (ffprobe), "" when not known
     int threads = 4;                   // decoder and filter threads
     std::string hw = "auto";           // PLAYER_HW_DECODE: auto, cuda, off
+    // The output fills a GPU copy (PLAYER_GPU_FLOWS): frames NVDEC decodes stay on the GPU when
+    // the GPU conversion covers the clip (gpuconv.hpp). Set by the stream decoder, not in the key.
+    bool gpu_frames = false;
 
     // The stream key StreamDecoder opens (Media::mezz): "direct:" and the spec as JSON. A
     // different spec of the same file is another key, so the decoder opens it again.
@@ -53,8 +61,14 @@ public:
     // decode that fails (at open or mid-clip) goes on on the CPU, without failing the read.
     const char* decoder() const;
     // One frame of v210 at the output size and `audio_count` interleaved samples (48 kHz,
-    // channels()) from sample `audio_start` of the clip.
-    bool read(std::int64_t frame, std::uint8_t* v210, float* audio, std::uint64_t audio_start, int audio_count, std::string& error);
+    // channels()) from sample `audio_start` of the clip. Opened with gpu_frames, a frame NVDEC
+    // decoded is kept on the GPU instead: *gpu_frame is set (to be converted by gpu::convert) and
+    // `v210` is not written; else *gpu_frame is null and `v210` holds the frame.
+    bool read(std::int64_t frame, std::uint8_t* v210, float* audio, std::uint64_t audio_start, int audio_count, std::string& error,
+              std::shared_ptr<gpu::Frame>* gpu_frame = nullptr);
+    // Why the clip's frames are not kept on the GPU although asked for ("" when they are, or
+    // were not asked for): an interlaced source, BT.601 colours, ...
+    std::string gpu_frames_reason() const;
 
 private:
     struct Impl;
