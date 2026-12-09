@@ -1346,6 +1346,105 @@ void Output::writer_main() {
         } else {
             fill_src = black_frame(fmt.width, fmt.height);
         }
+        const int channels = cfg.audio_channels;
+        const std::uint32_t count = samples_in_grain(idx, gr);
+        const std::uint64_t sample_index = samples_until_grain(idx, gr);
+        std::vector<float> planar(static_cast<std::size_t>(channels) * count, 0.f);
+        const bool silence = idle || (transport == "pause" && cfg.pause_audio == PauseAudio::Silence) ||
+                             (src.type == "still" && src.audio == "silence");
+        // The clip's level and audio map (Library: gain_db, audio_map): a change of the level ramps
+        // across one grain, a change of the map crossfades across it, so neither clicks.
+        const auto gains = gains_.load();
+        struct Sound {
+            float l0 = 1, l1 = 1;
+            const std::vector<LinearPoint>* map = nullptr;
+            std::vector<LinearPoint> from;  // the map before, when it changed in this grain
+            bool changed = false;
+        };
+        static const std::vector<LinearPoint> kNoMap;
+        auto sound_of = [&](const std::string& item) {
+            const auto found = gains->find(item);
+            Sound snd;
+            snd.l1 = found == gains->end() ? 1.f : found->second.gain;
+            snd.map = found == gains->end() ? &kNoMap : &found->second.map;
+            auto [at, fresh] = applied_gain.try_emplace(item, snd.l1);
+            snd.l0 = at->second;
+            at->second = snd.l1;
+            auto [am, mfresh] = applied_map.try_emplace(item, *snd.map);
+            if (!(am->second == *snd.map)) {
+                snd.from = std::move(am->second);
+                snd.changed = true;
+                am->second = *snd.map;
+            }
+            return snd;
+        };
+        if (applied_gain.size() > 64) applied_gain.clear();
+        if (applied_map.size() > 64) applied_map.clear();
+        auto along = [&](std::uint32_t i) { return (static_cast<float>(i) + 0.5f) / static_cast<float>(count); };
+        // A clip's samples into `planar` through its map, times `gain(i)` and its level.
+        auto mix = [&](const Sound& snd, int sch, auto sample, auto gain) {
+            auto level = [&](std::uint32_t i) { return gain(i) * (snd.l0 + (snd.l1 - snd.l0) * along(i)); };
+            if (!snd.changed) {
+                mix_mapped(planar.data(), channels, count, sch, *snd.map, sample, level);
+                return;
+            }
+            mix_mapped(planar.data(), channels, count, sch, snd.from, sample, [&](std::uint32_t i) { return level(i) * (1 - along(i)); });
+            mix_mapped(planar.data(), channels, count, sch, *snd.map, sample, [&](std::uint32_t i) { return level(i) * along(i); });
+        };
+        if (playout_mode) {
+            // Each rolling clip's sound times its gain, ramped across the grain (a mix has no steps).
+            // Paused, parked, held and ended clips are silent.
+            auto add = [&](const Shown& l, const Pic& p, const LayerView& v, double g0, double g1) {
+                const auto& m = l.media;
+                if (!m || !m->ready || !v.rolling || (g0 <= 0 && g1 <= 0)) return;
+                const auto snd = sound_of(m->item_id);
+                auto gain = [&](std::uint32_t i) { return static_cast<float>(g0 + (g1 - g0) * along(i)); };
+                if (m->ram && m->clip.channels > 0 && m->clip.audio_samples > 0) {
+                    std::uint64_t offset = samples_until_grain(static_cast<std::uint64_t>(std::max<std::int64_t>(0, v.frame)), fmt.frame_rate);
+                    if (field == 1) offset += samples_in_grain(abs_frame * 2, gr);
+                    const int sch = m->clip.channels;
+                    mix(snd, sch, [&](std::uint32_t i) { return &m->clip.audio[((offset + i) % m->clip.audio_samples) * static_cast<std::uint64_t>(sch)]; }, gain);
+                } else if (p.streamed && p.streamed->channels > 0) {
+                    std::uint32_t offset = 0;
+                    if (field == 1) offset = samples_in_grain(abs_frame * 2, gr);
+                    const int sch = p.streamed->channels;
+                    const auto have = static_cast<std::uint32_t>(p.streamed->audio.size() / static_cast<std::size_t>(sch));
+                    const float* audio = p.streamed->audio.data();
+                    mix(snd, sch, [&](std::uint32_t i) { return offset + i < have ? audio + static_cast<std::size_t>(offset + i) * static_cast<std::size_t>(sch) : nullptr; }, gain);
+                }
+            };
+            add(shown_a, pic_a, pf.a, pf.a_gain0, pf.a_gain1);
+            add(shown_b, pic_b, pf.b, pf.b_gain0, pf.b_gain1);
+        } else if (!silence && (src.type == "pattern" || transport == "pause")) {
+            const bool flash = (src.sync_beep || src.pattern == "av_sync") && is_sync_frame(abs_frame, fmt.frame_rate) && field <= 0;
+            render_audio(program_for(src, channels), sample_index, static_cast<int>(count), flash, planar.data());
+        } else if (!silence && media->ram && media->clip.channels > 0 && media->clip.audio_samples > 0) {
+            const Rational fr = fmt.frame_rate;
+            const std::uint64_t base = samples_until_grain(static_cast<std::uint64_t>(std::max<std::int64_t>(0, media_frame)), fr);
+            std::uint64_t offset = base;
+            if (field == 1) offset += samples_in_grain(abs_frame * 2, gr);
+            const int sch = media->clip.channels;
+            mix(sound_of(media->item_id), sch, [&](std::uint32_t i) { return &media->clip.audio[((offset + i) % media->clip.audio_samples) * static_cast<std::uint64_t>(sch)]; },
+                [](std::uint32_t) { return 1.f; });
+        } else if (!silence && streamed && streamed->channels > 0) {
+            // The streamed frame's samples (the second field takes the frame's second part).
+            std::uint32_t offset = 0;
+            if (field == 1) offset = samples_in_grain(abs_frame * 2, gr);
+            const int sch = streamed->channels;
+            const auto have = static_cast<std::uint32_t>(streamed->audio.size() / static_cast<std::size_t>(sch));
+            const float* audio = streamed->audio.data();
+            mix(sound_of(media->item_id), sch, [&](std::uint32_t i) { return offset + i < have ? audio + static_cast<std::size_t>(offset + i) * static_cast<std::size_t>(sch) : nullptr; },
+                [](std::uint32_t) { return 1.f; });
+        } else if (!silence && src.type == "still") {
+            render_audio(program_for(src, channels), sample_index, static_cast<int>(count), false, planar.data());
+        }
+        // Written now, before the picture is placed, overlaid, converted and committed: the audio's
+        // samples [t, t + grain) are then in the flow a moment after t, not after all the video work
+        // (readers such as the audio mixer wait that much less, 2.2.1).
+        bool audio_late = false;
+        if (write_a && flows_open_) {
+            if (!audio_.write_audio(sample_index, planar.data(), channels, static_cast<int>(count))) audio_late = true;
+        }
         SlotState* fill_slot = video_grain.direct ? &fill_slots[fill] : nullptr;
         SlotState* key_slot = key_grain_target.direct ? &key_slots[key] : nullptr;
         place_still(fill, full_bytes, fmt.width, fmt.height, fill_src, fill_slot ? &fill_slot->fill : nullptr);
@@ -1510,101 +1609,7 @@ void Output::writer_main() {
             key_.write_video(idx, field_key.data(), field_key.size());
         }
 
-        const int channels = cfg.audio_channels;
-        const std::uint32_t count = samples_in_grain(idx, gr);
-        const std::uint64_t sample_index = samples_until_grain(idx, gr);
-        std::vector<float> planar(static_cast<std::size_t>(channels) * count, 0.f);
-        const bool silence = idle || (transport == "pause" && cfg.pause_audio == PauseAudio::Silence) ||
-                             (src.type == "still" && src.audio == "silence");
-        // The clip's level and audio map (Library: gain_db, audio_map): a change of the level ramps
-        // across one grain, a change of the map crossfades across it, so neither clicks.
-        const auto gains = gains_.load();
-        struct Sound {
-            float l0 = 1, l1 = 1;
-            const std::vector<LinearPoint>* map = nullptr;
-            std::vector<LinearPoint> from;  // the map before, when it changed in this grain
-            bool changed = false;
-        };
-        static const std::vector<LinearPoint> kNoMap;
-        auto sound_of = [&](const std::string& item) {
-            const auto found = gains->find(item);
-            Sound snd;
-            snd.l1 = found == gains->end() ? 1.f : found->second.gain;
-            snd.map = found == gains->end() ? &kNoMap : &found->second.map;
-            auto [at, fresh] = applied_gain.try_emplace(item, snd.l1);
-            snd.l0 = at->second;
-            at->second = snd.l1;
-            auto [am, mfresh] = applied_map.try_emplace(item, *snd.map);
-            if (!(am->second == *snd.map)) {
-                snd.from = std::move(am->second);
-                snd.changed = true;
-                am->second = *snd.map;
-            }
-            return snd;
-        };
-        if (applied_gain.size() > 64) applied_gain.clear();
-        if (applied_map.size() > 64) applied_map.clear();
-        auto along = [&](std::uint32_t i) { return (static_cast<float>(i) + 0.5f) / static_cast<float>(count); };
-        // A clip's samples into `planar` through its map, times `gain(i)` and its level.
-        auto mix = [&](const Sound& snd, int sch, auto sample, auto gain) {
-            auto level = [&](std::uint32_t i) { return gain(i) * (snd.l0 + (snd.l1 - snd.l0) * along(i)); };
-            if (!snd.changed) {
-                mix_mapped(planar.data(), channels, count, sch, *snd.map, sample, level);
-                return;
-            }
-            mix_mapped(planar.data(), channels, count, sch, snd.from, sample, [&](std::uint32_t i) { return level(i) * (1 - along(i)); });
-            mix_mapped(planar.data(), channels, count, sch, *snd.map, sample, [&](std::uint32_t i) { return level(i) * along(i); });
-        };
-        if (playout_mode) {
-            // Each rolling clip's sound times its gain, ramped across the grain (a mix has no steps).
-            // Paused, parked, held and ended clips are silent.
-            auto add = [&](const Shown& l, const Pic& p, const LayerView& v, double g0, double g1) {
-                const auto& m = l.media;
-                if (!m || !m->ready || !v.rolling || (g0 <= 0 && g1 <= 0)) return;
-                const auto snd = sound_of(m->item_id);
-                auto gain = [&](std::uint32_t i) { return static_cast<float>(g0 + (g1 - g0) * along(i)); };
-                if (m->ram && m->clip.channels > 0 && m->clip.audio_samples > 0) {
-                    std::uint64_t offset = samples_until_grain(static_cast<std::uint64_t>(std::max<std::int64_t>(0, v.frame)), fmt.frame_rate);
-                    if (field == 1) offset += samples_in_grain(abs_frame * 2, gr);
-                    const int sch = m->clip.channels;
-                    mix(snd, sch, [&](std::uint32_t i) { return &m->clip.audio[((offset + i) % m->clip.audio_samples) * static_cast<std::uint64_t>(sch)]; }, gain);
-                } else if (p.streamed && p.streamed->channels > 0) {
-                    std::uint32_t offset = 0;
-                    if (field == 1) offset = samples_in_grain(abs_frame * 2, gr);
-                    const int sch = p.streamed->channels;
-                    const auto have = static_cast<std::uint32_t>(p.streamed->audio.size() / static_cast<std::size_t>(sch));
-                    const float* audio = p.streamed->audio.data();
-                    mix(snd, sch, [&](std::uint32_t i) { return offset + i < have ? audio + static_cast<std::size_t>(offset + i) * static_cast<std::size_t>(sch) : nullptr; }, gain);
-                }
-            };
-            add(shown_a, pic_a, pf.a, pf.a_gain0, pf.a_gain1);
-            add(shown_b, pic_b, pf.b, pf.b_gain0, pf.b_gain1);
-        } else if (!silence && (src.type == "pattern" || transport == "pause")) {
-            const bool flash = (src.sync_beep || src.pattern == "av_sync") && is_sync_frame(abs_frame, fmt.frame_rate) && field <= 0;
-            render_audio(program_for(src, channels), sample_index, static_cast<int>(count), flash, planar.data());
-        } else if (!silence && media->ram && media->clip.channels > 0 && media->clip.audio_samples > 0) {
-            const Rational fr = fmt.frame_rate;
-            const std::uint64_t base = samples_until_grain(static_cast<std::uint64_t>(std::max<std::int64_t>(0, media_frame)), fr);
-            std::uint64_t offset = base;
-            if (field == 1) offset += samples_in_grain(abs_frame * 2, gr);
-            const int sch = media->clip.channels;
-            mix(sound_of(media->item_id), sch, [&](std::uint32_t i) { return &media->clip.audio[((offset + i) % media->clip.audio_samples) * static_cast<std::uint64_t>(sch)]; },
-                [](std::uint32_t) { return 1.f; });
-        } else if (!silence && streamed && streamed->channels > 0) {
-            // The streamed frame's samples (the second field takes the frame's second part).
-            std::uint32_t offset = 0;
-            if (field == 1) offset = samples_in_grain(abs_frame * 2, gr);
-            const int sch = streamed->channels;
-            const auto have = static_cast<std::uint32_t>(streamed->audio.size() / static_cast<std::size_t>(sch));
-            const float* audio = streamed->audio.data();
-            mix(sound_of(media->item_id), sch, [&](std::uint32_t i) { return offset + i < have ? audio + static_cast<std::size_t>(offset + i) * static_cast<std::size_t>(sch) : nullptr; },
-                [](std::uint32_t) { return 1.f; });
-        } else if (!silence && src.type == "still") {
-            render_audio(program_for(src, channels), sample_index, static_cast<int>(count), false, planar.data());
-        }
-        if (write_a && flows_open_) {
-            if (!audio_.write_audio(sample_index, planar.data(), channels, static_cast<int>(count))) late = true;
-        }
+        if (audio_late) late = true;
         if (write_d && flows_open_) {
             // Same index as the video grain: at an interlaced format each field has its own ANC grain.
             auto grain_anc = encode_anc_grain(anc_packet_for_grain(idx, fmt, tc, cfg.atc));

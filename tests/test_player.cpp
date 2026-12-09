@@ -37,6 +37,9 @@
 
 #include <unistd.h>
 
+#include <mxl/flow.h>
+#include <mxl/mxl.h>
+
 using namespace mtp;
 
 TEST_CASE("format parse and interlaced grain rate") {
@@ -1558,6 +1561,55 @@ TEST_CASE("NMOS resources carry the fields IS-04 v1.3 requires") {
     for (const char* k : {"frame_width", "frame_height", "colorspace", "source_id", "device_id", "parents"}) CHECK_MESSAGE(vf.contains(k), k);
     CHECK(vf.at("version") == v);
     CHECK(nmos_flow_json(m, audio, v).contains("sample_rate"));
+}
+
+TEST_CASE("a grain's audio is in the flow at the grain's own samples") {
+    // MXL addresses a sample range by its end: before 2.2.1 grain k's audio went to grain k - 1's
+    // samples (one grain before its picture).
+    const auto dir = std::filesystem::temp_directory_path() / ("lm-playout-audio-" + std::to_string(::getpid()));
+    std::filesystem::remove_all(dir);
+    {
+        MxlSession session;
+        session.open(dir.string(), "", 200'000'000ull);
+        const auto ids = derive_output_ids(node_id_from_seed("audio-index"), 0, *parse_format("1080p50"), 2, false);
+        MxlFlow flow;
+        flow.open(session, audio_flow_json(ids.audio_flow, "Out 1 audio", "Out 1", 2, ids.audio_source, ids.device));
+        REQUIRE(flow.active());
+        const Rational r50{50, 1};
+        const std::uint64_t grain = 90'000'000'000ull;
+        const std::uint64_t first = samples_until_grain(grain, r50);
+        const auto count = samples_in_grain(grain, r50);
+        REQUIRE(count == 960);
+        std::vector<float> planar(2 * count);
+        for (std::uint32_t i = 0; i < count; ++i) {
+            planar[i] = static_cast<float>(i);              // channel 1: the sample's offset in the grain
+            planar[count + i] = -static_cast<float>(i);     // channel 2
+        }
+        REQUIRE(flow.write_audio(first, planar.data(), 2, static_cast<int>(count)));
+
+        auto* inst = static_cast<mxlInstance>(session.instance());
+        mxlFlowReader reader = nullptr;
+        REQUIRE(mxlCreateFlowReader(inst, flow.id().c_str(), "", &reader) == MXL_STATUS_OK);
+        mxlFlowRuntimeInfo info{};
+        REQUIRE(mxlFlowReaderGetRuntimeInfo(reader, &info) == MXL_STATUS_OK);
+        CHECK(info.headIndex == first + count);
+        mxlWrappedMultiBufferSlice slices{};
+        REQUIRE(mxlFlowReaderGetSamples(reader, first + count, count, 0, &slices) == MXL_STATUS_OK);
+        auto sample = [&](int c, std::uint32_t i) {
+            const auto& f0 = slices.base.fragments[0];
+            const auto n0 = static_cast<std::uint32_t>(f0.size / sizeof(float));
+            const auto& f = i < n0 ? f0 : slices.base.fragments[1];
+            const auto at = i < n0 ? i : i - n0;
+            return reinterpret_cast<const float*>(static_cast<const std::uint8_t*>(f.pointer) + static_cast<std::size_t>(c) * slices.stride)[at];
+        };
+        for (std::uint32_t i : {0u, 1u, 480u, 959u}) {
+            CHECK(sample(0, i) == static_cast<float>(i));
+            CHECK(sample(1, i) == -static_cast<float>(i));
+        }
+        mxlReleaseFlowReader(inst, reader);
+        flow.close(session);
+    }
+    std::filesystem::remove_all(dir);
 }
 
 TEST_CASE("a format change deletes the old flow and keeps the sender") {

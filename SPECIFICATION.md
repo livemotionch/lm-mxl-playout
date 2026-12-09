@@ -31,6 +31,10 @@ Design principles:
 
 1. **Frame-accurate, TAI-locked output.** Every output writes exactly one grain per
    TAI grain index at its configured rate. Playback never drifts, stalls or skips.
+   A grain's audio is the samples of the grain's own time, `[t, t + grain)` (2.2.1; before,
+   one grain earlier, so the sound led the picture by a grain), and it is written as soon
+   as the grain is due and its frame decoded, before the picture is composed, converted
+   and committed, so audio readers such as the audio mixer wait a minimum (2.2.1).
 2. **Heavy work at upload, light work at playback.** Transcoding, scaling,
    deinterlacing, loop alignment and audio conforming happen in a background
    conversion job; playback only decodes an intra-frame mezzanine or reads raw

@@ -1,5 +1,21 @@
 # Changelog
 
+## 2.2.1 (2026-12-09)
+
+### Audio on time and in sync
+
+- **A grain's audio is stamped at its own samples.** MXL's `mxlFlowWriterOpenSamples` takes the
+  range's end (head) index; the writer passed the grain's first sample, so grain *k*'s audio went to
+  grain *k − 1*'s samples: the sound led the picture by one grain (20 ms at 50p, 16.7 ms at 59.94)
+  and readers saw it arrive a grain later than due (the audio mixer measured 24–30 ms and delayed the
+  players' inputs by 30–40 ms). `MxlFlow::write_audio` takes the first sample and passes the end
+  (since the first version, from mxl-test-player).
+- **The audio is written before the video work.** Once the grain's frames are known (decoded), its
+  audio is rendered and committed, then the picture is placed, overlaid, burnt in, converted (GPU or
+  CPU) and committed. The samples `[t, t + grain)` are in the flow a moment after `t` instead of after
+  all the video work, so the audio mixer's automatic input delay for a player is a few ms.
+- Test: a grain's audio read back from MXL at the grain's own samples (head index, values).
+
 ## 2.2.0 (2026-12-09)
 
 ### GPU decoding

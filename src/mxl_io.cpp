@@ -197,10 +197,13 @@ bool MxlFlow::write_data(std::uint64_t index, const std::uint8_t* data, std::siz
     return st == MXL_STATUS_OK;
 }
 
-bool MxlFlow::write_audio(std::uint64_t sample_index, const float* planar, int channels, int count) {
+bool MxlFlow::write_audio(std::uint64_t first_sample, const float* planar, int channels, int count) {
     if (!writer_ || !planar || count <= 0 || channels <= 0) return false;
     mxlMutableWrappedMultiBufferSlice slices{};
-    auto st = mxlFlowWriterOpenSamples(static_cast<mxlFlowWriter>(writer_), sample_index, static_cast<std::size_t>(count), &slices);
+    // OpenSamples takes the head index: the range's end (it writes [index - count, index)).
+    // Before 2.2.1 this passed the first sample, so a grain's audio was stamped one grain early.
+    const std::uint64_t end = first_sample + static_cast<std::uint64_t>(count);
+    auto st = mxlFlowWriterOpenSamples(static_cast<mxlFlowWriter>(writer_), end, static_cast<std::size_t>(count), &slices);
     if (st != MXL_STATUS_OK) return false;
     const int nch = static_cast<int>(slices.count);
     const auto stride = slices.stride;

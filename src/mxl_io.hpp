@@ -52,7 +52,9 @@ public:
     void close(MxlSession& session);
 
     bool write_video(std::uint64_t index, const std::uint8_t* data, std::size_t size);
-    bool write_audio(std::uint64_t sample_index, const float* planar, int channels, int count);
+    // `count` samples per channel from sample `first_sample` on: MXL's sample range
+    // [first_sample, first_sample + count), which MXL addresses by its end.
+    bool write_audio(std::uint64_t first_sample, const float* planar, int channels, int count);
     bool write_data(std::uint64_t index, const std::uint8_t* data, std::size_t size);
 
     // Opens grain `index` to be written in place: returns its payload and size, or nullptr.
