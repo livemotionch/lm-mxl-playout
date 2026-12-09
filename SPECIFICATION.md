@@ -35,6 +35,9 @@ Design principles:
    one grain earlier, so the sound led the picture by a grain), and it is written as soon
    as the grain is due and its frame decoded, before the picture is composed, converted
    and committed, so audio readers such as the audio mixer wait a minimum (2.2.1).
+   Each output renders `PLAYER_WRITE_AHEAD_GRAINS` (default 1) grains ahead of the TAI
+   clock (2.3.0): a grain keeps its own time and is in the flows before it, also when
+   rendering it takes long; commands air that many grains later.
 2. **Heavy work at upload, light work at playback.** Transcoding, scaling,
    deinterlacing, loop alignment and audio conforming happen in a background
    conversion job; playback only decodes an intra-frame mezzanine or reads raw
@@ -560,6 +563,7 @@ Configuration (env > file > default; invalid exits 78):
 | `PLAYER_RAM_CLIP_MAX_S` / `PLAYER_RAM_BUDGET_MB` | 20 / 4096 |
 | `PLAYER_PREROLL_FRAMES` | 25 |
 | `PLAYER_DECODE_THREADS` | 4 (decoder and filter threads of a clip that plays as uploaded) |
+| `PLAYER_WRITE_AHEAD_GRAINS` | 1 (2.3.0; 0–4: grains rendered ahead of the TAI clock, §1) |
 | `PLAYER_HW_DECODE` | `auto` (2.2.0; `auto`, `cuda` or `off`, §6.3) |
 | `PLAYER_GPU_FLOWS` | `auto` (2.2.0; `auto` or `off`: GPU copies of the video flows, §6.3) |
 | `PLAYER_GPU_FLOWS_HOST` | `on-demand` (2.2.0; `on-demand` or `always`: host grains of a picture converted on the GPU) |

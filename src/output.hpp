@@ -45,7 +45,7 @@ struct SourceDesc {
 class Output {
 public:
     Output(int index, OutputConfig cfg, VideoFormat platform, MxlSession& mxl, Library& library, Uuid node, std::string font_dir,
-           double ram_max_s, int preroll_frames = 25);
+           double ram_max_s, int preroll_frames = 25, int write_ahead_grains = 0);
     ~Output();
     void start();
     void join();
@@ -141,6 +141,8 @@ private:
     Media load_animation(const LibraryItem& item, const std::filesystem::path& dir, const VideoFormat& fmt) const;
 
     int index_;
+    // Grains rendered ahead of the TAI clock (PLAYER_WRITE_AHEAD_GRAINS).
+    std::uint64_t write_ahead_ = 0;
     MxlSession& mxl_;
     Library& library_;
     Uuid node_;

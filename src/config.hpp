@@ -125,6 +125,9 @@ struct Config {
     double ram_clip_max_s = 20;
     int ram_budget_mb = 4096;
     int preroll_frames = 25;
+    // PLAYER_WRITE_AHEAD_GRAINS: each output renders this many grains ahead of the TAI clock
+    // (2.3.0), so a grain is in its flows before its time even when rendering it takes long.
+    int write_ahead_grains = 1;
     CueMode cue_mode = CueMode::Park;
     bool auto_take = false;
     std::string config_dir = "/config";

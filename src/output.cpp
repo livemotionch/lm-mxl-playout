@@ -172,8 +172,9 @@ nlohmann::json source_to_json(const SourceDesc& s) {
 }
 
 Output::Output(int index, OutputConfig cfg, VideoFormat platform, MxlSession& mxl, Library& library, Uuid node, std::string font_dir,
-               double ram_max_s, int preroll_frames)
+               double ram_max_s, int preroll_frames, int write_ahead_grains)
     : index_(index),
+      write_ahead_(static_cast<std::uint64_t>(std::max(0, write_ahead_grains))),
       mxl_(mxl),
       library_(library),
       node_(std::move(node)),
@@ -713,7 +714,8 @@ void Output::sync_layers() {
 std::int64_t Output::frame_now() const {
     const Rational gr = fmt_.grain_rate();
     mxlRational rr{gr.num, gr.den};
-    const std::uint64_t idx = mxlGetCurrentIndex(&rr);
+    // The grain the writer writes now: the current one plus the write-ahead.
+    const std::uint64_t idx = mxlGetCurrentIndex(&rr) + write_ahead_;
     return static_cast<std::int64_t>(fmt_.interlaced() ? idx / 2 : idx);
 }
 
@@ -858,9 +860,12 @@ void Output::writer_main() {
         stream_held = streaming;
         const Rational gr = fmt.grain_rate();
         mxlRational rr{gr.num, gr.den};
-        const std::uint64_t now = mxlGetCurrentIndex(&rr);
+        // The grain to write: `write_ahead_` grains after the current one (PLAYER_WRITE_AHEAD_GRAINS),
+        // so it is in the flows before its time even when rendering it takes most of a grain;
+        // it is stamped with its own time (when it airs), only rendered earlier.
+        const std::uint64_t now = mxlGetCurrentIndex(&rr) + write_ahead_;
         if (have_last && now <= last_index) {
-            const auto ns = mxlGetNsUntilIndex(last_index + 1, &rr);
+            const auto ns = mxlGetNsUntilIndex(last_index + 1 - write_ahead_, &rr);
             if (ns != MXL_UNDEFINED_INDEX && ns > 0) mxlSleepForNs(std::min<std::uint64_t>(ns, 20000000ull));
             continue;
         }

@@ -697,6 +697,7 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
                       {"outputs", cfg.outputs},
                       {"audio_channels", cfg.audio_channels},
                       {"hw_decode", cfg.hw_decode},
+                      {"write_ahead_grains", cfg.write_ahead_grains},
                       {"hw_decode_gpu_opens", hw_decode_gpu_opens()},
                       {"hw_decode_fallbacks", hw_decode_fallbacks()},
                       {"gpu_flows", cfg.gpu_flows},
@@ -1138,7 +1139,7 @@ App::App(Config cfg) : impl_(new Impl(std::move(cfg))) {
     for (int i = 0; i < impl_->cfg.outputs; ++i) {
         auto o = std::make_unique<Output>(i, impl_->cfg.output_configs[static_cast<std::size_t>(i)], impl_->cfg.format, impl_->mxl, impl_->library,
                                           impl_->node, impl_->cfg.font_dir, impl_->cfg.ram_clip_max_s,
-                                          impl_->cfg.preroll_frames);
+                                          impl_->cfg.preroll_frames, impl_->cfg.write_ahead_grains);
         o->on_change = [this] { impl_->save_state(); };
         impl_->outputs.push_back(std::move(o));
     }

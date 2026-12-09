@@ -1612,6 +1612,19 @@ TEST_CASE("a grain's audio is in the flow at the grain's own samples") {
     std::filesystem::remove_all(dir);
 }
 
+TEST_CASE("PLAYER_WRITE_AHEAD_GRAINS: one grain by default, 0 to 4") {
+    const char* env[] = {"NMOS_SEED=ahead-unit", "NMOS_HOST_ADDRESS=10.0.0.1", nullptr};
+    CHECK(load_config("/tmp/does-not-exist-player.json", env).write_ahead_grains == 1);
+    const char* off[] = {"NMOS_SEED=ahead-unit", "NMOS_HOST_ADDRESS=10.0.0.1", "PLAYER_WRITE_AHEAD_GRAINS=0", nullptr};
+    const auto cfg = load_config("/tmp/does-not-exist-player.json", off);
+    CHECK(cfg.write_ahead_grains == 0);
+    bool listed = false;
+    for (const auto& st : cfg.settings) listed |= st.key == "PLAYER_WRITE_AHEAD_GRAINS" && st.value == "0";
+    CHECK(listed);
+    const char* bad[] = {"NMOS_SEED=ahead-unit", "NMOS_HOST_ADDRESS=10.0.0.1", "PLAYER_WRITE_AHEAD_GRAINS=5", nullptr};
+    CHECK_THROWS_AS(load_config("/tmp/does-not-exist-player.json", bad), ConfigError);
+}
+
 TEST_CASE("a format change deletes the old flow and keeps the sender") {
     const auto node = node_id_from_seed("stale-unit");
     auto model = [&](const OutputIds& ids, bool anc) {

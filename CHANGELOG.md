@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.3.0 (2026-12-09)
+
+### Write-ahead
+
+- **Each output renders one grain ahead of the TAI clock** (`PLAYER_WRITE_AHEAD_GRAINS`, default
+  `1`, 0–4). A grain is still stamped with its own time (when it airs) and is written a grain
+  earlier, so it is in its flows before its time even when rendering it takes most of a grain (a
+  frame decoded late, a burn-in, a transition). With 2.2.1 the audio of a playing clip was still up
+  to 12 ms late now and then, and the audio mixer delayed the player by 13 ms; with the write-ahead
+  nothing is late. A take or any command airs that many grains later (one grain: 20 ms at 50p);
+  scheduled times and timecodes keep their grain. `0`: rendered in its own grain, as before.
+- `GET /api/v1/info` `write_ahead_grains`.
+- Test: the setting (default, range, listed with the settings).
+
 ## 2.2.1 (2026-12-09)
 
 ### Audio on time and in sync
