@@ -4,7 +4,10 @@
 Player A plays two clips: Out 1 an H.264 clip as uploaded (decoded while it plays, one GOP, 4 s
 looping), Out 2 a converted clip from RAM (2 s looping). Player B starts as a standby on the same
 output domain, seed, library and state file, with ports of its own (as the orchestrator starts the
-new version), takes over A's state and A's flows at a grain, and A stops. `player_grain_sums`
+new version), takes over A's state and A's flows at a grain, and A stops. Before that, a standby
+whose flows differ from A's (another format, one output; in A's output domain and in an empty one)
+is still a standby: A holds its presence lock in CONFIG_DIR (mxl-handover 0.3), and stopping that
+standby leaves A and its output domain alone. `player_grain_sums`
 reads every video grain and every grain's audio samples of both outputs meanwhile: none may be
 missing or invalid, and from the switch on B's grains must be A's (the clips loop: grain i shows
 what grain i - loop showed, bit for bit, picture and sound).
@@ -29,7 +32,7 @@ ROOT = Path(__file__).resolve().parents[2]
 BUILD = ROOT / os.environ.get("BUILD_DIR", "build")
 WORK = Path(os.environ.get("HANDOVER_ROOT", "/tmp/lm-playout-handover"))
 FMT, FPS = "720p50", 50
-PORTS = {"a": (18150, 18151), "b": (18152, 18153)}
+PORTS = {"a": (18150, 18151), "b": (18152, 18153), "c": (18154, 18155)}
 LOOP_A, LOOP_B = 200, 100  # the clips' lengths in frames
 procs, failures = [], []
 libc = ctypes.CDLL(None)
@@ -198,6 +201,30 @@ def main():
     playout("a", 0, {"action": "cue", "item_id": direct, "end": "loop", "take": True})
     playout("a", 1, {"action": "cue", "item_id": ram, "end": "loop", "take": True})
     wait("both playing", lambda: all(call("a", "GET", f"/api/v1/outputs/{o}")[1]["playout"]["state"] == "playing" for o in (0, 1)))
+
+    # A standby whose flows differ from A's (another format, one output: none of A's flow ids) is
+    # still a standby: A holds the presence lock in CONFIG_DIR. Once in A's output domain, once in
+    # an empty one (only the presence lock tells). Stopping it leaves A and A's domain alone.
+    check("A holds its presence lock", (WORK / "config" / ".mxl-handover.lock").exists())
+    a_flows = {call("a", "GET", f"/api/v1/outputs/{o}")[1]["video_flow_id"] for o in (0, 1)}
+    for label, domain in (("in A's output domain", WORK / "domain"), ("in another output domain", WORK / "domain-c")):
+        c = player("c", env, {"LM_HANDOVER": "standby", "PLAYER_FORMAT": "1080p25", "PLAYER_OUTPUTS": "1",
+                              "MXL_OUTPUT_DOMAIN_DIR": str(domain)})
+        st = ho("c")
+        c_flow = call("c", "GET", "/api/v1/outputs/0")[1]["video_flow_id"]
+        check(f"a standby with other flows {label} is a standby", st["phase"] == "standby" and not st["registered"],
+              (st["phase"], st["registered"]))
+        check(f"its flows are not A's ({label})", c_flow not in a_flows, c_flow)
+        code, _, _ = call("c", "POST", "/api/v1/outputs/0/playout", {"action": "pause"}, ok=(503,))
+        check(f"it refuses control ({label})", code == 503)
+        before = ho("a")["last_written"]
+        stop(c)
+        log = (WORK / "c.log").read_text()
+        check(f"stopping it leaves A's output domain ({label})",
+              (WORK / "domain" / "domain_def.json").exists() and "removed own MXL domain" not in log)
+        wait("A writes on", lambda: ho("a")["last_written"] > before + FPS // 2)
+        check(f"A is still active and writes ({label})", ho("a")["phase"] == "active")
+        (WORK / "c.log").rename(WORK / f"c-{domain.name}.log")
 
     # Something moving: no freeze until it ended (a 1 s mix into the clip again, from its start).
     playout("a", 0, {"action": "cue", "item_id": direct, "end": "loop"})

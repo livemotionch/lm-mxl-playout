@@ -1,17 +1,19 @@
 // The handover (updates without interruption): the playout's snapshot, restored in another process,
 // goes on frame for frame as the original; what refuses a freeze; the grain mapping between rates;
-// a read-only library.
+// a read-only library; the start-up check (presence lock in CONFIG_DIR).
 #include "config.hpp"
 #include "media.hpp"
 #include "output.hpp"
 #include "playout.hpp"
 
 #include <doctest.h>
+#include <mxl_handover.hpp>
 
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <memory>
+#include <cstdlib>
 #include <unistd.h>
 #include <vector>
 
@@ -216,4 +218,42 @@ TEST_CASE("handover: a read-only library writes nothing (a standby reads the run
         CHECK(fs::exists(dir / "index.json"));
     }
     fs::remove_all(dir);
+}
+
+TEST_CASE("handover: a standby sees the running process by its presence lock in CONFIG_DIR, whatever flows it writes") {
+    namespace fs = std::filesystem;
+    using mxl_handover::Handover;
+    using mxl_handover::Presence;
+    using mxl_handover::Start;
+    const fs::path root = fs::temp_directory_path() / ("mtp-presence-" + std::to_string(::getpid()));
+    fs::remove_all(root);
+    const std::string config = (root / "config").string();
+    // The output domain has no flow the standby could find (the running process writes flows of
+    // another format, or none yet): only the presence lock tells.
+    const std::string domain = (root / "domain").string();
+    fs::create_directories(domain);
+    ::unsetenv(mxl_handover::env);
+    {
+        Presence running;
+        CHECK(Handover::start(config, domain, running) == Start::active);  // no LM_HANDOVER: active
+        CHECK(running.held());
+        CHECK(fs::exists(fs::path(config) / mxl_handover::presence_file));
+        ::setenv(mxl_handover::env, "standby", 1);
+        Presence next;
+        CHECK(Handover::start(config, domain, next) == Start::standby);
+        CHECK(next.held());
+        // A third one (an update started again while a standby waits) is a standby too.
+        Presence third;
+        CHECK(Handover::start(config, domain, third) == Start::standby);
+    }
+    {
+        // Both gone (a reboot, or the old process stopped): a standby starts active.
+        Presence alone;
+        CHECK(Handover::start(config, domain, alone) == Start::active);
+        // Another instance (its own CONFIG_DIR) does not count.
+        Presence other;
+        CHECK(Handover::start((root / "other").string(), domain, other) == Start::active);
+    }
+    ::unsetenv(mxl_handover::env);
+    fs::remove_all(root);
 }

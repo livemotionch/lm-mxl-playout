@@ -449,7 +449,7 @@ library and `/config`, ports of its own), takes over what is on air, and writes 
 grains from a grain `at` on while the old one writes those below it. Each grain of every flow
 (video, audio, ANC, key) is written by exactly one process; consumers see no gap. The state
 machine, the start-up check, the routes and the control guard are the vendored header
-`third_party/mxl_handover/mxl_handover.hpp` (mxl-handover v0.2.0).
+`third_party/mxl_handover/mxl_handover.hpp` (mxl-handover v0.3.0 from 2.4.1).
 
 - **Routes** under `/api/v1/handover` on `WEB_PORT`: `GET` (phase, index, grain rate,
   write_from/until, last_written, loaded, ready, frozen, busy, registered, version), `POST
@@ -457,8 +457,11 @@ machine, the start-up check, the routes and the control guard are the vendored h
   `release {at}`, `activate {at}`, `register`, `abort`. Grains count at the platform format's
   grain rate (`PLAYER_FORMAT`; fields for an interlaced format); an output of another rate maps
   its grains to the first handover grain at or after them.
-- **Standby**: decided before the outputs open: a standby when another process holds the
-  first output's video flow (else it starts active, with a warning). It opens the same flows,
+- **Standby**: decided before the outputs open. First thing, every process takes a shared
+  presence lock on `.mxl-handover.lock` in `CONFIG_DIR` (the instance's volume) and keeps it for
+  its whole run; a standby when another process holds that lock or writes any flow in the output
+  domain (2.4.1; 2.4.0 looked at the first output's video flow only), else it starts active, with
+  a warning. It opens the same flows,
   writes no grain, does not register in NMOS, does not write the state file, the library's
   `index.json`/`item.json` or `_uploads`, runs no conversion or measurement, fills no GPU copy,
   and answers 503 (`Retry-After: 1`) to every request that is not a GET, on `WEB_PORT` and to

@@ -1,6 +1,25 @@
 # Changelog
 
-## 2.4.0 (unreleased)
+## 2.4.1 (unreleased)
+
+### Handover: a standby by the presence lock
+
+- **A standby no longer starts active when the running player writes other flows than it would
+  compute** (another format or number of outputs, a changed setting): the start-up check is
+  mxl-handover v0.3.0's `Handover::start` (vendored `mxl_handover.hpp`, unchanged). First thing,
+  before any flow opens, every player takes a shared presence lock on `.mxl-handover.lock` in
+  `CONFIG_DIR` (the instance's volume, shared by both versions) and keeps it for its whole run; a
+  `LM_HANDOVER=standby` player is a standby when another one holds that lock, or (2.4.0, without
+  the lock) writes any flow in the output domain. 2.4.0 looked at the first output's video flow
+  only: a multiviewer with the same check on the dev VM started active next to the running one,
+  registered the same NMOS node and, stopped by the orchestrator, removed the running one's output
+  domain.
+- Tests: a unit test of the start-up check (the lock in `CONFIG_DIR`, nothing in the output
+  domain); `tests/integration/handover.py` starts a standby with other flows than the running
+  player (1080p25, one output), in its output domain and in an empty one: a standby both times,
+  refuses control, and stopping it leaves the running player and its output domain alone.
+
+## 2.4.0 (2026-12-11)
 
 ### Updates without interruption
 

@@ -129,14 +129,14 @@ SourceDesc source_from_preset(const json& p) {
 // within it.
 constexpr double kHandoverHorizonS = 10;
 
-// What a process starts as: a standby when LM_HANDOVER=standby and another process writes the
-// first output's video flow; its library is then read only.
-mxl_handover::Start handover_start(Config& cfg) {
+// What a process starts as. First thing, before any flow opens: the process takes its presence
+// lock in CONFIG_DIR (the instance's volume, shared by every version; held for the whole run). A
+// standby when LM_HANDOVER=standby and another process of this instance runs: it holds that lock,
+// or (a version before 2.4.1) writes any flow in the output domain, whatever format or flows it
+// has. A standby's library is read only.
+mxl_handover::Start handover_start(Config& cfg, mxl_handover::Presence& presence) {
     mxl_handover::logger() = [](bool warning, const std::string& m) { warning ? log_warn(m) : log_info(m); };
-    const auto& oc = cfg.output_configs.at(0);
-    const VideoFormat fmt = oc.format.empty() ? cfg.format : parse_format(oc.format).value_or(cfg.format);
-    const auto ids = derive_output_ids(node_id_from_seed(cfg.nmos_seed), 0, fmt, oc.audio_channels, oc.key_mode == KeyMode::V210a);
-    const auto start = mxl_handover::Handover::at_start(cfg.mxl_domain_dir, ids.video_flow.str());
+    const auto start = mxl_handover::Handover::start(cfg.config_dir, cfg.mxl_domain_dir, presence);
     cfg.library_read_only = start == mxl_handover::Start::standby;
     return start;
 }
@@ -152,6 +152,8 @@ struct Upload {
 }  // namespace
 
 struct App::Impl {
+    // This process's presence lock (handover_start): first, so it goes last.
+    std::unique_ptr<mxl_handover::Presence> presence;
     Config cfg;
     MxlSession mxl;
     Library library;
@@ -1300,9 +1302,12 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
 }
 
 App::App(Config cfg) {
-    // Before the output flows open: a standby when another process writes them.
-    const auto start = handover_start(cfg);
+    // Before the output flows open: the presence lock; a standby when another process of this
+    // instance runs.
+    auto presence = std::make_unique<mxl_handover::Presence>();
+    const auto start = handover_start(cfg, *presence);
     impl_ = new Impl(std::move(cfg));
+    impl_->presence = std::move(presence);
     impl_->handover = std::make_unique<mxl_handover::Handover>(start);
     impl_->node = node_id_from_seed(impl_->cfg.nmos_seed);
     impl_->domain_id = impl_->cfg.mxl_domain_id.empty() ? domain_id_from_seed(impl_->cfg.nmos_seed).str() : impl_->cfg.mxl_domain_id;
