@@ -1,5 +1,35 @@
 # Changelog
 
+## 2.4.0 (unreleased)
+
+### Updates without interruption
+
+- **A new version takes over a running player without a missing grain** (the platform's handover,
+  lm-mxl-stack `docs/function-handover.md`, with the vendored `mxl_handover.hpp` of mxl-handover
+  v0.2.0). Started with `LM_HANDOVER=standby` next to the running player (same seed, output
+  domain, library and `/config`, ports of its own), it opens the same flows and writes nothing,
+  registers nothing, saves nothing, converts nothing and refuses control (503, `Retry-After`).
+  `POST /api/v1/handover/freeze` on the running player answers its state: the state file's
+  content and what is on air, anchored to output frames (each layer's clip, playlist, end action,
+  transition, `origin_frame`/`origin_pos`; the test source's origin). The standby loads it, loads
+  the clips itself, ticks the playout up to its own frame and decodes the streamed clips from where
+  they play (primed a second ahead), draws every grain into nothing, and is `ready` when every
+  output drew 10 grains from its own media (about 1.5 s). Both then switch at a grain: picture,
+  sound (sample-exact: a grain's samples), ANC and key. The old player leaves the state, the
+  library and the output domain to the new one when it stops.
+- **A clip's sound after a seek or a loop no longer depends on what was decoded before**: each seek
+  of a clip that plays as uploaded starts a new audio decoder instead of flushing it (FFmpeg's AAC
+  decoder keeps its noise substitution generator over a flush), so every loop sounds the same, bit
+  for bit, and a new process that starts at the clip's start sounds as the old one.
+- A freeze waits (409 `busy`, with the reason) while a transition or a fade runs, a clip loads or
+  waits to start, or two clip changes come within 10 s.
+- Routes `GET /api/v1/handover`, `POST /api/v1/handover/{freeze,load,release,activate,register,abort}`.
+- Test `tests/integration/handover.py` (two processes on real MXL flows, every grain of both
+  outputs' video and audio across the switch: none missing or invalid, bit for bit what the old
+  process drew one loop earlier) and lab tool `player_grain_sums`; unit tests of the snapshot
+  (restored at every point of a rundown, it goes on frame for frame), the busy rule, the grain
+  mapping and the read-only library.
+
 ## 2.3.0 (2026-12-09)
 
 ### Write-ahead

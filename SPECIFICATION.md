@@ -441,6 +441,69 @@ is kept (configurable retention) so changing the platform format later is possib
 
 ---
 
+### 7.3 Updates without interruption (handover, 2.4.0)
+
+The platform's handover (lm-mxl-stack `docs/function-handover.md`): a new version starts next
+to the running one as a **standby** (`LM_HANDOVER=standby`, the same seed, output domain,
+library and `/config`, ports of its own), takes over what is on air, and writes the output
+grains from a grain `at` on while the old one writes those below it. Each grain of every flow
+(video, audio, ANC, key) is written by exactly one process; consumers see no gap. The state
+machine, the start-up check, the routes and the control guard are the vendored header
+`third_party/mxl_handover/mxl_handover.hpp` (mxl-handover v0.2.0).
+
+- **Routes** under `/api/v1/handover` on `WEB_PORT`: `GET` (phase, index, grain rate,
+  write_from/until, last_written, loaded, ready, frozen, busy, registered, version), `POST
+  freeze {timeout_ms?}` (answers `{snapshot, index}`; 409 `busy` with the reason), `load`,
+  `release {at}`, `activate {at}`, `register`, `abort`. Grains count at the platform format's
+  grain rate (`PLAYER_FORMAT`; fields for an interlaced format); an output of another rate maps
+  its grains to the first handover grain at or after them.
+- **Standby**: decided before the outputs open: a standby when another process holds the
+  first output's video flow (else it starts active, with a warning). It opens the same flows,
+  writes no grain, does not register in NMOS, does not write the state file, the library's
+  `index.json`/`item.json` or `_uploads`, runs no conversion or measurement, fills no GPU copy,
+  and answers 503 (`Retry-After: 1`) to every request that is not a GET, on `WEB_PORT` and to
+  IS-05 on `NMOS_PORT`. A frozen or handed-over process refuses control the same way. A
+  control request holds the control lock; the freeze takes it alone, so none runs across it.
+- **Snapshot** (JSON, `schema` 1): the state file's content (outputs' settings, `master_*`,
+  cue mode, auto take, presets, playlists) and, per output, what is on air, anchored to the
+  output's frame numbers (TAI frame indices): the playout's program, incoming and next layers
+  (clip spec with in/out, end action, transition; the playlist it came from; loaded and its
+  length; playing/started/rolled/ended/waiting; `origin_frame` and `origin_pos`: the clip shows
+  position `origin_pos + (frame - origin_frame)`; `hold_pos`; the end action before a `loop`),
+  the transition (kind, start frame, length, to black), the layer serial and the last frame
+  ticked; and the test source with its origin. Nothing in it depends on the process: the new
+  one computes every frame from it as the old one does.
+- **Load**: the standby reads the library again (what changed since it started), applies the
+  state, restores each output's playout and ticks it frame by frame from the snapshot's frame to
+  its own (end actions and auto-advances land on the frames they landed on in the old process).
+  Its loader loads the layers' media itself. A clip that streams (played as uploaded, or a long
+  mezzanine) is primed at the frame it will show one second later (a seek into a long GOP takes
+  longer than a grain), then taken frame by frame; a stream that was late is primed again with
+  twice the lead (up to 8 s). Once loaded the standby draws every grain (picture, sound,
+  burn-ins) into its own buffers, without opening an MXL grain. It is **ready** when every
+  output drew 10 grains in a row from its own media (each streamed clip on air from its stream
+  in time, every other layer loaded): about 1.5 s after the load for a clip played as uploaded.
+- **Busy** (no freeze): a transition or a fade runs; the clip on air is loading or waits to
+  start; the program waits for the next clip; the next clip is not loaded while the program
+  hands over to it within 10 s; or two clip changes come within 10 s (the clip after the next
+  one is cued and loaded by each process on its own, so they could differ). One clip change in
+  the window is fine: both processes know the next clip is loaded and change at the same frame.
+  A test source whose origin is not set yet (a command this grain) is busy too.
+- **After the switch** the new process keeps the state file, the library (it starts the
+  conversions and measurements) and the output domain, and fills the GPU copies (it becomes
+  their native writer once the old process let go; meanwhile its grains are host grains). The
+  old one leaves them all alone when it stops (`MXL_CLEANUP_ON_EXIT` too) and deregisters from
+  NMOS; a standby that never took over deregisters nothing.
+- **Limits**: both processes decode and draw during the handover (CPU and RAM twice for a
+  few seconds). A level the old process's measurement sets during the window is heard in the
+  new one from the switch. A burn-in of the host name shows the new container's. A streamed
+  clip's picture is the same bit for bit (decoded from the key frame before it); its sound is
+  when its decoder started where the old one's did (the clip's start: a loop, a clip of one GOP,
+  PCM). Otherwise AAC's noise substitution (PNS, a pseudo-random generator the decoder keeps
+  from where it started) and a resampled clip (not 48 kHz: the resampler's phase) can differ at
+  the noise floor until the clip's next loop or seek. Each seek starts a new audio decoder
+  (2.4.0), so every loop of a clip sounds the same.
+
 ## 8. NMOS
 
 - One Node, one Device; per output one video sender and one audio sender (plus
@@ -653,6 +716,12 @@ mezzanine on a Precision 3930 class CPU with zero underruns over 1 h; 2 outputs
   burn-in for every grain over 60 s, including 29.97 drop-frame; a PNG with alpha
   in `fill_key` mode produces fill and key flows with identical grain indices and
   the expected key values at sampled pixels.
+- Integration (2.4.0, `tests/integration/handover.py`, with `player_grain_sums`): two
+  processes on real MXL flows, an H.264 clip played as uploaded on Out 1 and a converted clip
+  from RAM on Out 2, both looping; B starts as a standby, A refuses a freeze during a mix, A is
+  frozen, B loads and warms up, they switch at a grain, A stops, B registers. Every video grain
+  and every grain's audio samples of both outputs across the switch: none missing or invalid,
+  and from the switch on B's grains are bit for bit the ones A drew one loop earlier.
 - NMOS conformance: AMWA IS-04-01, IS-05-01, IS-05-02, BCP-007-03-01.
 
 ## 12. Candidate features (decide before or during implementation)

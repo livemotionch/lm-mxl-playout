@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
 
 namespace mtp {
 
@@ -358,7 +359,7 @@ std::vector<LayerRef> Playout::layers() const {
     std::vector<LayerRef> out;
     for (const auto* l : {program_.get(), incoming_.get(), next_.get()}) {
         if (!l) continue;
-        out.push_back(LayerRef{l->id, l->spec, media_frame(*l, pos_at(*l, last_tick_))});
+        out.push_back(LayerRef{l->id, l->spec, media_frame(*l, pos_at(*l, last_tick_)), l->ready});
     }
     return out;
 }
@@ -452,6 +453,171 @@ nlohmann::json Playout::status(std::int64_t abs, double fps) const {
         j["playlist"] = nlohmann::json();
     }
     return j;
+}
+
+namespace {
+
+nlohmann::json spec_json(const ClipSpec& c) {
+    return nlohmann::json{{"item_id", c.item_id},
+                          {"name", c.name},
+                          {"type", c.type},
+                          {"in", c.in},
+                          {"out", c.out},
+                          {"hold_frames", c.hold_frames},
+                          {"frames_hint", c.frames_hint},
+                          {"end", end_action_name(c.end)},
+                          {"transition", transition_name(c.transition)},
+                          {"transition_frames", c.transition_frames},
+                          {"entry", c.entry},
+                          {"entry_id", c.entry_id}};
+}
+
+ClipSpec spec_from(const nlohmann::json& j) {
+    ClipSpec c;
+    c.item_id = j.at("item_id").get<std::string>();
+    c.name = j.value("name", "");
+    c.type = j.value("type", "video");
+    c.in = j.at("in").get<std::int64_t>();
+    c.out = j.at("out").get<std::int64_t>();
+    c.hold_frames = j.value("hold_frames", std::int64_t{0});
+    c.frames_hint = j.value("frames_hint", std::int64_t{0});
+    c.end = parse_end_action(j.at("end").get<std::string>(), EndAction::Stop);
+    c.transition = parse_transition(j.value("transition", "cut"), TransitionKind::Cut);
+    c.transition_frames = j.value("transition_frames", 0);
+    c.entry = j.value("entry", -1);
+    c.entry_id = j.value("entry_id", "");
+    return c;
+}
+
+}  // namespace
+
+nlohmann::json Playout::snapshot() const {
+    auto layer = [](const Layer* l) -> nlohmann::json {
+        if (!l) return nullptr;
+        nlohmann::json ctx = nullptr;
+        if (l->ctx) {
+            nlohmann::json entries = nlohmann::json::array();
+            for (const auto& e : l->ctx->entries) entries.push_back(spec_json(e));
+            ctx = nlohmann::json{{"id", l->ctx->id}, {"name", l->ctx->name}, {"loop", l->ctx->loop}, {"entries", std::move(entries)}};
+        }
+        return nlohmann::json{{"id", l->id},
+                              {"spec", spec_json(l->spec)},
+                              {"ctx", std::move(ctx)},
+                              {"ready", l->ready},
+                              {"media_frames", l->media_frames},
+                              {"playing", l->playing},
+                              {"started", l->started},
+                              {"rolled", l->rolled},
+                              {"ended", l->ended},
+                              {"waiting", l->waiting},
+                              {"start_at", l->start_at},
+                              {"ready_tick", l->ready_tick},
+                              {"origin_frame", l->origin_frame},
+                              {"origin_pos", l->origin_pos},
+                              {"hold_pos", l->hold_pos},
+                              {"end_before", l->end_before ? nlohmann::json(end_action_name(*l->end_before)) : nlohmann::json()}};
+    };
+    return nlohmann::json{{"cue_mode", cue_mode_name(cue_mode_)},
+                          {"auto_take", auto_take_},
+                          {"serial", serial_},
+                          {"last_tick", last_tick_},
+                          {"program", layer(program_.get())},
+                          {"incoming", layer(incoming_.get())},
+                          {"next", layer(next_.get())},
+                          {"transition",
+                           nlohmann::json{{"active", tr_.active},
+                                          {"kind", transition_name(tr_.kind)},
+                                          {"start", tr_.start},
+                                          {"frames", tr_.frames},
+                                          {"to_black", tr_.to_black}}}};
+}
+
+bool Playout::restore(const nlohmann::json& j, std::string& error) {
+    try {
+        // Layers cued from the same playlist share it again.
+        std::map<std::string, std::shared_ptr<const PlaylistContext>> contexts;
+        auto layer = [&](const nlohmann::json& lj) -> std::unique_ptr<Layer> {
+            if (lj.is_null()) return nullptr;
+            auto l = std::make_unique<Layer>();
+            l->id = lj.at("id").get<int>();
+            l->spec = spec_from(lj.at("spec"));
+            const auto& cj = lj.at("ctx");
+            if (!cj.is_null()) {
+                auto& shared = contexts[cj.dump()];
+                if (!shared) {
+                    auto ctx = std::make_shared<PlaylistContext>();
+                    ctx->id = cj.at("id").get<std::string>();
+                    ctx->name = cj.value("name", "");
+                    ctx->loop = cj.value("loop", false);
+                    for (const auto& e : cj.at("entries")) ctx->entries.push_back(spec_from(e));
+                    shared = std::move(ctx);
+                }
+                l->ctx = shared;
+            }
+            l->ready = lj.at("ready").get<bool>();
+            l->media_frames = lj.at("media_frames").get<std::int64_t>();
+            l->playing = lj.at("playing").get<bool>();
+            l->started = lj.at("started").get<bool>();
+            l->rolled = lj.at("rolled").get<bool>();
+            l->ended = lj.at("ended").get<bool>();
+            l->waiting = lj.at("waiting").get<bool>();
+            l->start_at = lj.at("start_at").get<std::int64_t>();
+            l->ready_tick = lj.at("ready_tick").get<std::int64_t>();
+            l->origin_frame = lj.at("origin_frame").get<std::int64_t>();
+            l->origin_pos = lj.at("origin_pos").get<std::int64_t>();
+            l->hold_pos = lj.at("hold_pos").get<std::int64_t>();
+            if (lj.contains("end_before") && lj.at("end_before").is_string())
+                l->end_before = parse_end_action(lj.at("end_before").get<std::string>(), EndAction::Stop);
+            return l;
+        };
+        auto program = layer(j.at("program"));
+        auto incoming = layer(j.at("incoming"));
+        auto next = layer(j.at("next"));
+        const auto& tj = j.at("transition");
+        Transition tr;
+        tr.active = tj.at("active").get<bool>();
+        tr.kind = parse_transition(tj.at("kind").get<std::string>(), TransitionKind::Cut);
+        tr.start = tj.at("start").get<std::int64_t>();
+        tr.frames = tj.at("frames").get<int>();
+        tr.to_black = tj.at("to_black").get<bool>();
+        cue_mode_ = parse_cue_mode(j.at("cue_mode").get<std::string>(), CueMode::Park);
+        auto_take_ = j.at("auto_take").get<bool>();
+        serial_ = j.at("serial").get<int>();
+        last_tick_ = j.at("last_tick").get<std::int64_t>();
+        program_ = std::move(program);
+        incoming_ = std::move(incoming);
+        next_ = std::move(next);
+        tr_ = tr;
+        return true;
+    } catch (const std::exception& ex) {
+        error = std::string("playout state: ") + ex.what();
+        return false;
+    }
+}
+
+std::string Playout::handover_busy(std::int64_t now, std::int64_t horizon) const {
+    if (tr_.active || incoming_) return tr_.to_black ? "a fade to black runs" : "a transition runs";
+    if (program_ && !program_->ready) return "the clip on air is loading";
+    if (program_ && program_->playing && !program_->started) return "a clip is about to start";
+    if (program_ && program_->waiting) return "the clip on air waits for the next clip to load";
+    if (!next_) return "";
+    // With auto take a clip cued after the program ended goes on air once loaded.
+    if (auto_take_ && (!program_ || program_->ended) && !next_->ready) return "the next clip is loading";
+    if (!program_ || !program_->playing || !program_->started) return "";  // nothing happens without a take
+    const std::int64_t len = length(*program_);
+    if (len <= 0) return "";
+    auto follows = [&](const Layer& l) { return l.spec.end == EndAction::Next || (auto_take_ && l.spec.end != EndAction::Loop); };
+    if (!follows(*program_)) return "";
+    // The frame the program hands over to the next clip (tick: at pos >= len - transition frames).
+    const int f = next_->spec.transition == TransitionKind::Cut ? 0 : next_->spec.transition_frames;
+    const std::int64_t change = now + std::max<std::int64_t>(0, len - f - pos_at(*program_, now));
+    if (change - now >= horizon) return "";
+    // The change itself is the same in both processes (both know the next clip is loaded) ...
+    if (!next_->ready) return "the next clip is loading and the clip on air ends soon";
+    // ... but the clip after the next one is loaded by each process on its own.
+    const std::int64_t next_len = length(*next_);
+    if (next_len > 0 && follows(*next_) && change + next_len - now < horizon) return "two clip changes come within the handover window";
+    return "";
 }
 
 }  // namespace mtp

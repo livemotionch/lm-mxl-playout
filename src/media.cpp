@@ -303,6 +303,7 @@ void remove_conversions(const fs::path& dir) {
 }  // namespace
 
 Library::Library(Config cfg) : cfg_(std::move(cfg)) {
+    read_only_ = cfg_.library_read_only;
     ram_->limit = static_cast<std::uint64_t>(std::max(0, cfg_.ram_budget_mb)) << 20;
     std::error_code ec;
     fs::create_directories(cfg_.library_dir, ec);
@@ -310,6 +311,12 @@ Library::Library(Config cfg) : cfg_(std::move(cfg)) {
 }
 
 Library::~Library() { stop(); }
+
+void Library::reload() {
+    std::lock_guard lock(mu_);
+    items_.clear();
+    load_index();
+}
 
 void Library::start() {
     stop_ = false;
@@ -372,7 +379,7 @@ void Library::load_index() {
     for (const auto& ent : fs::directory_iterator(dir, ec)) {
         if (ent.is_directory(ec) && fs::exists(ent.path() / "item.json", ec)) dirs.push_back(ent.path());
         // A temporary index left by a write that did not finish.
-        else if (ent.path().filename().string().rfind("index.json.tmp", 0) == 0) fs::remove(ent.path(), ec);
+        else if (!read_only_ && ent.path().filename().string().rfind("index.json.tmp", 0) == 0) fs::remove(ent.path(), ec);
     }
     std::sort(dirs.begin(), dirs.end());
     std::size_t restored = 0;
@@ -399,12 +406,16 @@ void Library::load_index() {
 
 // Callers hold mu_ (or are the constructor): one writer of index.json at a time in a process.
 void Library::save_index() const {
+    if (read_only_) return;
     json arr = json::array();
     for (const auto& it : items_) arr.push_back(to_json(it));
     write_json_atomic(fs::path(cfg_.library_dir) / "index.json", arr);
 }
 
-void Library::save_item(const LibraryItem& it) const { write_json_atomic(fs::path(item_dir(it.id)) / "item.json", to_json(it)); }
+void Library::save_item(const LibraryItem& it) const {
+    if (read_only_) return;
+    write_json_atomic(fs::path(item_dir(it.id)) / "item.json", to_json(it));
+}
 
 nlohmann::json Library::to_json(const LibraryItem& it) const {
     return json{{"id", it.id},
@@ -706,6 +717,7 @@ void Library::ensure_format(const std::string& id, const VideoFormat& format) {
         // A failed conversion is not queued again here (each play would queue it again, without
         // end); only an explicit re-convert does.
         if ((st == "ready" && !old_sprite) || st == "queued" || st == "running" || st == "failed") return;
+        if (read_only_) return;  // the process that keeps the library converts
         enqueue(id, format);
         return;
     }

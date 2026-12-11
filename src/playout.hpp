@@ -90,6 +90,7 @@ struct LayerRef {
     int id = 0;
     ClipSpec spec;
     std::int64_t preroll = 0;  // the media frame it starts at (for the decode-ahead)
+    bool ready = false;        // the playout counts it as loaded
 };
 
 class Playout {
@@ -138,6 +139,19 @@ public:
     bool idle() const { return !program_ && !incoming_ && !next_; }
     // The state, positions and countdowns at frame `abs` (`fps` output frames per second).
     nlohmann::json status(std::int64_t abs, double fps) const;
+
+    // The handover (SPECIFICATION.md §7.3): the whole state as JSON, anchored to output frames (each
+    // layer's origin frame and position), so another process that restores it and ticks the same
+    // frames shows the same layers at the same media frames. restore() replaces the state; false
+    // with `error` when the JSON is not one.
+    nlohmann::json snapshot() const;
+    bool restore(const nlohmann::json& j, std::string& error);
+    // Why the state cannot be handed over at frame `now` (empty: it can): what the old and the new
+    // process could do differently because each loads its media itself. A transition or a fade
+    // runs, a clip is loading or waits to start, the program waits for the next clip, or two clip
+    // changes come within `horizon` frames (the clip after the next one would be loaded by each
+    // process on its own while both still run).
+    std::string handover_busy(std::int64_t now, std::int64_t horizon) const;
 
 private:
     struct Layer {

@@ -585,6 +585,18 @@ void Output::reopen(const OutputConfig& cfg, const VideoFormat& fmt) {
     } catch (const std::exception& ex) {
         log_error(std::string("flow open failed: ") + ex.what());
     }
+    // A handover standby fills no GPU copy: the process on air is its native writer.
+    gpu_deferred_ = false;
+    if (flows_open_ && handover_ && !handover_->owns_state()) {
+        gpu_deferred_ = true;
+        std::lock_guard lock(gpu_mu_);
+        gpu_off_reason_ = "a handover standby: the GPU copy starts once this process is on air";
+        return;
+    }
+    open_gpu_copy(fmt);
+}
+
+void Output::open_gpu_copy(const VideoFormat& fmt) {
     // The video flow's GPU copy (PLAYER_GPU_FLOWS=auto): the output is its native writer.
     std::string why;
     const auto mode = parse_gpu_flows(library_.gpu_flows()).value_or(GpuFlows::Auto);
@@ -706,6 +718,7 @@ void Output::sync_layers() {
             found = layers_.emplace(r.id, std::move(e)).first;
         }
         found->second.spec = r.spec;  // the end action can change on air (loop)
+        found->second.playout_ready = r.ready;
         found->second.preroll = r.preroll;
         found->second.order = order++;
     }
@@ -816,6 +829,16 @@ void Output::writer_main() {
     std::unordered_map<const std::uint8_t*, SlotState> key_slots;
     std::vector<DrawnRect> drawn;
     bool stream_held = false;
+    // A warming standby's streamed clips on air (by layer): decoded ahead from a frame they reach
+    // later (a seek into a long GOP takes longer than a grain), then shown from there on.
+    struct WarmUp {
+        const Media* media = nullptr;
+        std::int64_t at = -1;     // the output frame the stream should hold `frame` by
+        std::int64_t frame = -1;
+        std::int64_t lead = 0;    // output frames ahead; doubled when the stream was late
+        bool done = false;
+    };
+    std::unordered_map<int, WarmUp> warmups;
     while (!stop_) {
         OutputConfig cfg;
         SourceDesc src;
@@ -869,8 +892,34 @@ void Output::writer_main() {
             if (ns != MXL_UNDEFINED_INDEX && ns > 0) mxlSleepForNs(std::min<std::uint64_t>(ns, 20000000ull));
             continue;
         }
-        if (have_last && now > last_index + 1) underruns_ += now - last_index - 1;
         const std::uint64_t idx = now;
+        // The handover: the grains this process writes. A loaded standby (also an activated one
+        // until its first grain) draws the others into nothing, so it is warm when it takes over;
+        // a standby before its state, and a process that handed over, draw nothing.
+        const std::uint64_t ho_grain = handover_ ? handover_grain(idx, gr, handover_rate_) : idx;
+        const bool writing = !handover_ || handover_->writes(ho_grain);
+        const bool warming = !writing && handover_->warms();
+        if (!writing && !warming) {
+            // Handed over: the playout is not ticked; an abort (it writes again) catches up first.
+            if (handover_->is_releasing()) {
+                std::lock_guard lock(mu_);
+                catch_up_ = true;
+            }
+            warm_streak_ = 0;
+            last_index = idx;
+            have_last = true;
+            continue;
+        }
+        if (writing) {
+            warmups.clear();
+            if (have_last && now > last_index + 1) underruns_ += now - last_index - 1;
+            if (gpu_deferred_ && flows_open_ && handover_ && handover_->owns_state()) {
+                gpu_deferred_ = false;
+                open_gpu_copy(fmt);
+            }
+        }
+        // MXL grains are opened and written only by the process that writes this grain.
+        const bool flows_out = writing && flows_open_;
         const bool inter = fmt.interlaced();
         const std::uint64_t abs_frame = inter ? idx / 2 : idx;
         std::int64_t media_frame = 0;
@@ -888,7 +937,9 @@ void Output::writer_main() {
             std::shared_ptr<const Media> media;
             ClipSpec spec;
             int decoder = -1;
+            int id = 0;
         } shown_a, shown_b;
+        bool layers_loaded = true;  // every layer the playout counts as loaded is loaded here (a standby's warmth)
         struct Prime {
             int id = 0;
             std::shared_ptr<const Media> media;
@@ -901,6 +952,18 @@ void Output::writer_main() {
         bool decoder_used[2] = {false, false};
         if (playout_mode) {
             std::lock_guard lock(mu_);
+            if (catch_up_) {
+                // A restored playout ticks the frames since its snapshot one by one: its end
+                // actions and transitions run at the frames they ran at in the old process.
+                const std::int64_t from = playout_.last_tick();
+                const auto to = static_cast<std::int64_t>(abs_frame);
+                if (to > from + 1 && to - from < 360000)
+                    for (std::int64_t f = from + 1; f < to; ++f) {
+                        playout_.tick(f);
+                        sync_layers();
+                    }
+                catch_up_ = false;
+            }
             pf = playout_.tick(static_cast<std::int64_t>(abs_frame));
             sync_layers();
             auto streams = [](const LayerMedia& e) { return e.media && e.media->ready && !e.media->mezz.empty() && !e.media->anim && e.media->frames > 0; };
@@ -924,9 +987,13 @@ void Output::writer_main() {
             }
             for (auto& [id, e] : layers_) {
                 const bool shown = id == pf.a.layer || id == pf.b.layer;
+                // A warming standby's clip on air was loaded in the old process (the playout says
+                // so): its stream warms up from where it plays (warm_up), not from its preroll.
+                if (warming && shown && e.playout_ready && e.media && e.media->ready) e.signalled = true;
                 const bool unsignalled = e.media && e.media->ready && !e.signalled;
-                if (id == pf.a.layer) shown_a = Shown{e.media, e.spec, e.decoder};
-                else if (id == pf.b.layer) shown_b = Shown{e.media, e.spec, e.decoder};
+                if (id == pf.a.layer) shown_a = Shown{e.media, e.spec, e.decoder, id};
+                else if (id == pf.b.layer) shown_b = Shown{e.media, e.spec, e.decoder, id};
+                if (e.playout_ready && !(e.media && e.media->ready && (e.signalled || shown))) layers_loaded = false;
                 if (e.decoder >= 0 && (!shown || unsignalled)) primes.push_back(Prime{id, e.media, e.spec, e.decoder, e.preroll, unsignalled});
             }
             idle = !pf.a.layer && !pf.b.layer;
@@ -1018,7 +1085,7 @@ void Output::writer_main() {
         GrainTarget video_grain;
         GrainTarget key_grain_target;
         std::uint8_t* fill = full.data();
-        if (write_v && flows_open_ && !inter) {
+        if (write_v && flows_out && !inter) {
             video_grain.open(video_, idx, full_bytes + a10_bytes);
             if (video_grain.direct) fill = video_grain.payload;
         }
@@ -1070,7 +1137,7 @@ void Output::writer_main() {
             }
             key_buf.resize(full_bytes);
             key = key_buf.data();
-            if (write_k && flows_open_ && !inter) {
+            if (write_k && flows_out && !inter) {
                 key_grain_target.open(key_, idx, full_bytes);
                 if (key_grain_target.direct) key = key_grain_target.payload;
             }
@@ -1129,6 +1196,28 @@ void Output::writer_main() {
             hi = spec.out > 0 ? std::min(spec.out, m.frames) : m.frames;
             if (hi <= lo) hi = lo + 1;
         };
+        // A warming standby's stream of a clip on air: primed at the frame it shows `lead` frames
+        // later (at once when it stands still), taken from then on. False while it primes (black).
+        auto warm_up = [&](StreamDecoder& dec, const Shown& l, const std::shared_ptr<const Media>& m, std::int64_t f, std::int64_t lo, std::int64_t hi,
+                           bool rolling) {
+            auto& w = warmups[l.id];
+            if (w.media != m.get()) w = WarmUp{m.get(), -1, -1, std::max<std::int64_t>(1, std::llround(fmt.frame_rate.to_double())), false};
+            if (w.done) return true;
+            const auto abs = static_cast<std::int64_t>(abs_frame);
+            const bool loop = l.spec.end == EndAction::Loop;
+            if (w.at < 0 || abs > w.at) {
+                if (w.at >= 0 && rolling) w.lead = std::min<std::int64_t>(w.lead * 2, 8 * std::llround(fmt.frame_rate.to_double()));
+                const std::int64_t ahead = f + (rolling ? w.lead : 0);
+                w.at = abs + (rolling ? w.lead : 0);
+                w.frame = loop ? lo + (ahead - lo) % std::max<std::int64_t>(1, hi - lo) : std::min(ahead, hi - 1);
+            }
+            if (abs < w.at || !dec.has(m, f)) {
+                dec.prime(m, m->mezz, w.frame, lo, hi, loop);
+                return false;
+            }
+            w.done = true;
+            return true;
+        };
         // `rolling`: a frame missing from the stream counts as missed (not while the stream primes).
         auto layer_pic = [&](const Shown& l, std::int64_t frame, bool rolling) {
             Pic p;
@@ -1165,13 +1254,14 @@ void Output::writer_main() {
                 std::int64_t lo = 0, hi = 1;
                 window(*m, l.spec, lo, hi);
                 auto& dec = *decoders_[l.decoder];
+                if (warming && !warm_up(dec, l, m, std::clamp<std::int64_t>(frame, 0, m->frames - 1), lo, hi, rolling)) return p;
                 const auto* sf = dec.take(m, m->mezz, std::clamp<std::int64_t>(frame, 0, m->frames - 1), lo, hi, l.spec.end == EndAction::Loop);
                 if (sf && (sf->gpu ? gpu_fits(*sf->gpu) : sf->v210.size() == full_bytes)) {
                     if (sf->gpu) p.gpu = sf->gpu.get();
                     else p.fill = sf->v210.data();
                     p.streamed = sf;
                 } else {
-                    if (rolling) ++stream_missed_;
+                    if (rolling && writing) ++stream_missed_;
                     const auto& sh = dec.shown();
                     if (sh.gpu && gpu_fits(*sh.gpu)) p.gpu = sh.gpu.get();
                     else if (sh.v210.size() == full_bytes) p.fill = sh.v210.data();
@@ -1202,6 +1292,19 @@ void Output::writer_main() {
             }
             if (pf.a.layer) pic_a = layer_pic(shown_a, pf.a.frame, pf.a.rolling);
             if (pf.b.layer) pic_b = layer_pic(shown_b, pf.b.frame, pf.b.rolling);
+            if (warming) {
+                // Warm: each layer on air drawn from its media (a streamed clip from its stream, in
+                // time), every other loaded.
+                auto drawn_ok = [](const Shown& l, const Pic& p, const LayerView& v) {
+                    if (!v.layer) return true;
+                    const auto& m = l.media;
+                    if (!m || !m->ready) return false;
+                    if (!m->mezz.empty() && !m->anim) return p.streamed != nullptr;
+                    return p.fill != nullptr || p.gpu != nullptr;
+                };
+                const bool ok = layers_loaded && drawn_ok(shown_a, pic_a, pf.a) && drawn_ok(shown_b, pic_b, pf.b);
+                warm_streak_ = ok ? warm_streak_.load() + 1 : 0;
+            }
             // One clip on air, decoded on the GPU, no overlay: converted into the GPU copy's slot.
             // Anything else the CPU makes, with the GPU's frames brought to it.
             if (gpu_on && !idle && !pf.transition && pic_a.gpu && !pic_a.token && !pic_a.alpha && !overlay_draws) {
@@ -1334,7 +1437,7 @@ void Output::writer_main() {
             const StreamDecoder::Frame* f = streamed;
             if (!(f && (f->gpu ? gpu_fits(*f->gpu) : f->v210.size() == full_bytes))) {
                 streamed = nullptr;
-                ++stream_missed_;
+                if (writing) ++stream_missed_;
                 f = &dec.shown();
             }
             if (f->gpu && gpu_fits(*f->gpu) && gpu_on && !overlay_draws) {
@@ -1350,6 +1453,11 @@ void Output::writer_main() {
             item_name = media->name;
         } else {
             fill_src = black_frame(fmt.width, fmt.height);
+        }
+        if (warming && !playout_mode) {
+            // A test source: its media loaded (a streamed video in time).
+            const bool ok = idle || src.type == "pattern" || (media->ready && (!streaming || streamed));
+            warm_streak_ = ok ? warm_streak_.load() + 1 : 0;
         }
         const int channels = cfg.audio_channels;
         const std::uint32_t count = samples_in_grain(idx, gr);
@@ -1447,7 +1555,7 @@ void Output::writer_main() {
         // samples [t, t + grain) are then in the flow a moment after t, not after all the video work
         // (readers such as the audio mixer wait that much less, 2.2.1).
         bool audio_late = false;
-        if (write_a && flows_open_) {
+        if (write_a && flows_out) {
             if (!audio_.write_audio(sample_index, planar.data(), channels, static_cast<int>(count))) audio_late = true;
         }
         SlotState* fill_slot = video_grain.direct ? &fill_slots[fill] : nullptr;
@@ -1574,9 +1682,9 @@ void Output::writer_main() {
             late = !video_grain.commit_as_is(!host);
         } else if (video_grain.opened()) {
             late = !video_grain.commit(full.data(), full_bytes, a10, a10_bytes);
-        } else if (write_v && flows_open_ && !inter && !v210a) {
+        } else if (write_v && flows_out && !inter && !v210a) {
             late = !video_.write_video(idx, full.data(), full_bytes); // the grain did not open: fails the same way
-        } else if (write_v && flows_open_) {
+        } else if (write_v && flows_out) {
             // An interlaced grain is one field cut from the frame.
             std::vector<std::uint8_t> grain;
             if (inter) {
@@ -1606,22 +1714,25 @@ void Output::writer_main() {
         }
         if (key_grain_target.opened()) {
             key_grain_target.commit(key_buf.data(), full_bytes);
-        } else if (write_k && flows_open_ && !inter) {
+        } else if (write_k && flows_out && !inter) {
             key_.write_video(idx, key, full_bytes);
-        } else if (write_k && flows_open_) {
+        } else if (write_k && flows_out) {
             std::vector<std::uint8_t> field_key(v210_size(fmt.width, fmt.field_height()));
             extract_v210_field(key, fmt.width, fmt.height, lines, field_key.data());
             key_.write_video(idx, field_key.data(), field_key.size());
         }
 
         if (audio_late) late = true;
-        if (write_d && flows_open_) {
+        if (write_d && flows_out) {
             // Same index as the video grain: at an interlaced format each field has its own ANC grain.
             auto grain_anc = encode_anc_grain(anc_packet_for_grain(idx, fmt, tc, cfg.atc));
             data_.write_data(idx, grain_anc.data(), grain_anc.size());
         }
-        if (late) underruns_++;
-        grains_++;
+        if (writing) {
+            if (late) underruns_++;
+            grains_++;
+            if (handover_) handover_->wrote(ho_grain);
+        }
         last_index = idx;
         have_last = true;
         if (publish_thumb) {
@@ -1941,6 +2052,104 @@ std::vector<std::uint8_t> Output::thumbnail() const {
         }
     }
     return thumb_;
+}
+
+std::uint64_t handover_grain(std::uint64_t index, Rational rate, Rational reference) {
+    if (rate == reference || rate.num <= 0 || rate.den <= 0 || reference.num <= 0 || reference.den <= 0) return index;
+    // ceil(index * reference / rate)
+    const unsigned __int128 num = static_cast<unsigned __int128>(index) * static_cast<std::uint64_t>(reference.num) * static_cast<std::uint64_t>(rate.den);
+    const unsigned __int128 den = static_cast<unsigned __int128>(static_cast<std::uint64_t>(reference.den)) * static_cast<std::uint64_t>(rate.num);
+    return static_cast<std::uint64_t>((num + den - 1) / den);
+}
+
+void Output::set_handover(mxl_handover::Handover* handover, Rational reference) {
+    std::lock_guard lock(mu_);
+    handover_ = handover;
+    handover_rate_ = reference;
+}
+
+nlohmann::json Output::handover_snapshot() const {
+    std::lock_guard lock(mu_);
+    nlohmann::json load_src = source_to_json(load_src_);
+    load_src["alpha_item"] = load_src_.alpha_item;
+    nlohmann::json src = source_to_json(source_);
+    src["alpha_item"] = source_.alpha_item;
+    return nlohmann::json{{"index", index_},
+                          {"format", fmt_.name},
+                          {"playout", playout_.snapshot()},
+                          // The test player's source: its origin on the output's frames.
+                          {"test",
+                           nlohmann::json{{"source", std::move(src)},
+                                          {"transport", transport_},
+                                          {"loop", loop_},
+                                          {"origin_valid", origin_valid_},
+                                          {"origin_frame", origin_frame_index_},
+                                          {"origin_media", origin_media_},
+                                          {"hold_frame", hold_frame_},
+                                          {"play_origin_grain", play_origin_grain_},
+                                          {"load_override", load_override_},
+                                          {"load_source", std::move(load_src)}}}};
+}
+
+bool Output::handover_restore(const nlohmann::json& j, std::string& error) {
+    std::lock_guard lock(mu_);
+    try {
+        if (j.at("format").get<std::string>() != fmt_.name) {
+            error = "output " + std::to_string(index_ + 1) + " plays " + j.at("format").get<std::string>() + ", this one " + fmt_.name;
+            return false;
+        }
+        const auto& t = j.at("test");
+        SourceDesc src = source_from_json(t.at("source"));
+        src.alpha_item = t.at("source").value("alpha_item", false);
+        SourceDesc load_src = source_from_json(t.at("load_source"));
+        load_src.alpha_item = t.at("load_source").value("alpha_item", false);
+        const std::string transport = t.at("transport").get<std::string>();
+        const bool loop = t.at("loop").get<bool>();
+        const bool origin_valid = t.at("origin_valid").get<bool>();
+        const auto origin_frame = t.at("origin_frame").get<std::int64_t>();
+        const auto origin_media = t.at("origin_media").get<std::int64_t>();
+        const auto hold_frame = t.at("hold_frame").get<std::int64_t>();
+        const auto play_origin = t.at("play_origin_grain").get<std::uint64_t>();
+        const bool load_override = t.at("load_override").get<bool>();
+        if (!playout_.restore(j.at("playout"), error)) return false;
+        source_ = std::move(src);
+        load_src_ = std::move(load_src);
+        load_override_ = load_override;
+        transport_ = transport;
+        loop_ = cfg_.loop = loop;
+        origin_valid_ = origin_valid;
+        origin_frame_index_ = origin_frame;
+        origin_media_ = origin_media;
+        hold_frame_ = hold_frame;
+        play_origin_grain_ = play_origin;
+        cfg_.cue_mode = playout_.cue_mode();
+        cfg_.auto_take = playout_.auto_take();
+    } catch (const std::exception& ex) {
+        error = "output " + std::to_string(index_ + 1) + ": " + ex.what();
+        return false;
+    }
+    // Its media loads again (this process's own), the playout's layers first.
+    media_gen_++;
+    for (auto& [id, e] : layers_)
+        if (e.media) layer_graveyard_.push_back(std::move(e.media));
+    layers_.clear();
+    sync_layers();
+    catch_up_ = true;
+    warm_streak_ = 0;
+    return true;
+}
+
+std::string Output::handover_busy(double horizon_s) const {
+    std::lock_guard lock(mu_);
+    const std::string who = "output " + std::to_string(index_ + 1) + ": ";
+    if (source_.type == "playout") {
+        const auto horizon = static_cast<std::int64_t>(std::llround(horizon_s * fmt_.frame_rate.to_double()));
+        const auto why = playout_.handover_busy(frame_now(), horizon);
+        return why.empty() ? why : who + why;
+    }
+    // The test player's source: its origin is set by the writer's next grain.
+    if (!origin_valid_) return who + "the test source is starting";
+    return "";
 }
 
 std::vector<float> Output::meters() const {

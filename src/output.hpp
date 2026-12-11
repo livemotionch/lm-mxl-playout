@@ -10,6 +10,8 @@
 #include "playout.hpp"
 #include "stream.hpp"
 
+#include <mxl_handover.hpp>
+
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -89,6 +91,22 @@ public:
     std::uint64_t gpu_grains_uploaded() const;
     std::uint64_t host_grains_skipped() const;
     std::uint64_t gpu_frames_downloaded() const { return gpu_downloads_.load(); }
+
+    // The handover (SPECIFICATION.md §7.3). Before start(): the process's handover state, whose grains
+    // count at `reference` (the platform format's grain rate). The writer writes a grain only when
+    // the handover says so, and while a loaded standby waits it draws every frame into nothing.
+    void set_handover(mxl_handover::Handover* handover, Rational reference);
+    // What is on air, anchored to output frames (the playout's layers, the test source's origin).
+    nlohmann::json handover_snapshot() const;
+    // A standby takes it over (its media then loads and its streams decode up to it).
+    bool handover_restore(const nlohmann::json& j, std::string& error);
+    // Why the output cannot be handed over now (empty: it can); `horizon_s`: the window a
+    // handover takes, from the freeze to the switch.
+    std::string handover_busy(double horizon_s) const;
+    // A loaded standby drew its last frames from its own media (the clips on air decoded in time,
+    // the next one loaded): ready to take over.
+    bool handover_warm() const { return warm_streak_.load() >= kWarmGrains; }
+    static constexpr int kWarmGrains = 10;
 
     std::function<void()> on_change;
 
@@ -214,12 +232,21 @@ private:
         // The playout was told it is ready: when loaded, or for a streamed video once its stream
         // holds its first frame (so a take never cuts to a frame that is not decoded).
         bool signalled = false;
+        bool playout_ready = false;  // the playout counts it as loaded (a restored layer: the old process did)
     };
     std::map<int, LayerMedia> layers_;
     std::vector<std::shared_ptr<const Media>> layer_graveyard_;  // freed by the loader
 
     MxlFlow video_, audio_, data_, key_;
     bool flows_open_ = false;
+
+    // The handover: which grains this process writes (null: all), at which grain rate it counts.
+    mxl_handover::Handover* handover_ = nullptr;
+    Rational handover_rate_{50, 1};
+    std::atomic<int> warm_streak_{0};  // grains a warming standby drew from its own media in a row
+    bool catch_up_ = false;            // mu_: a restored playout ticks every frame up to now first
+    bool gpu_deferred_ = false;        // writer: the GPU copy waits until this process is on air
+    void open_gpu_copy(const VideoFormat& fmt);
 
     // The video flow's GPU copy (made by reopen; the writer thread fills it, status() reads it).
     std::atomic<std::shared_ptr<GpuFlowWriter>> gpu_flow_;
@@ -259,6 +286,11 @@ private:
     mutable std::mutex meter_mu_;
     std::vector<float> meters_;
 };
+
+// Grain `index` of a flow at `rate` counted at the handover's `reference` rate: the first
+// reference grain that starts at or after it. Both processes map the same way, so each grain is
+// written by exactly one of them.
+std::uint64_t handover_grain(std::uint64_t index, Rational rate, Rational reference);
 
 SourceDesc source_from_json(const nlohmann::json& j);
 nlohmann::json source_to_json(const SourceDesc& s);

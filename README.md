@@ -36,6 +36,10 @@ The UI's **Playout** tab is the operator screen: the output's picture, meters an
 
 Playout state (what is on air) is not kept over a restart: an output comes back black, with its playlists and cue mode.
 
+## Updates without interruption
+
+A new version takes over a running one without a missing grain (the platform's handover, lm-mxl-stack `docs/function-handover.md`; `SPECIFICATION.md` §7.3). The orchestrator starts it as a standby (`LM_HANDOVER=standby`, the same seed, output domain, library and `/config`, ports of its own): it opens the same flows and writes nothing. It freezes the running player, which answers what is on air anchored to output frames (each clip's origin frame and position, its playlist, end action and transition), loads that into the standby, which loads the clips itself and decodes them up to where they play, and once the standby is ready (about 1.5 s) both switch at a grain: the old player writes the grains below it, the new one those from it, picture and sound. The old player then stops and leaves the state, the library and the output domain to the new one, which registers in NMOS. A freeze waits (409 `busy`) while a transition or fade runs, a clip loads, or two clip changes come within 10 s.
+
 ## Run on the platform
 
 The platform mounts `/Volumes/mxl`, sets uid 1000, and injects the pod IP as `NMOS_HOST_ADDRESS`. Use the pod network. Set `NMOS_SEED`, `NMOS_LABEL`, `NMOS_TAGS`, the registry and the Query API (registration port + 1), `MXL_OUTPUT_DOMAIN_DIR`, `MXL_CLEANUP_ON_EXIT=true` and a writable `/config`. `deploy/k8s/deployment.yaml` is an example. `production-up` waits for `/readyz`, which stays 503 until the Query API lists this node.
@@ -90,6 +94,7 @@ Precedence is environment, then the JSON file (`--config`, else `PLAYER_CONFIG`,
 | `HOST_ID` | unset | Legacy seed prefix when `NMOS_SEED` is unset. Not an address |
 | `SHUTDOWN_TIMEOUT_S` | `10` | Bound for SIGTERM cleanup |
 | `WEB_PORT` | `8130` | UI, REST, probes, metrics, `/api/v1/events`, and the widgets |
+| `LM_HANDOVER` | unset | `standby`: start as the standby of an update without interruption (set by the orchestrator); without another process on the flows it starts active |
 | `WIDGET_FRAME_ANCESTORS` | `'self'` | CSP `frame-ancestors` of the `/widget` pages; `/widgets` answers these origins with CORS. `;`, `,` or control characters exit 78 |
 
 `NMOS_HOST_ADDRESS` is the node `href`, `api.endpoints[].host` and the IS-05 control href. `HOST_ID` is not announced. The UI WebSocket is on `WEB_PORT`. This process does not listen on `NMOS_PORT+1`.
@@ -121,6 +126,7 @@ Precedence is environment, then the JSON file (`--config`, else `PLAYER_CONFIG`,
 | POST, PUT | `/api/v1/uploads`, `/api/v1/uploads/{id}/chunks/{n}`, `/api/v1/uploads/{id}/complete` |
 | GET | `/api/v1/jobs` |
 | WebSocket | `/api/v1/events` on `WEB_PORT` |
+| GET, POST | `/api/v1/handover`, `/api/v1/handover/{freeze,load,release,activate,register,abort}` (updates without interruption) |
 | GET | `/widgets`, `/widget/transport?output=<n>`, `/widget/shotbox?output=<n>`, `/widget/rundown?output=<n>[&playlist=<id>]`, each `[&theme=dark\|light\|transparent]` (below) |
 | GET, PATCH | `/x-nmos/node/v1.3/…`, `/x-nmos/connection/v1.1/single/senders/{id}/staged` on `NMOS_PORT` |
 
@@ -159,6 +165,7 @@ python3 tests/integration/playout.py          # PLAYOUT_STREAM=1: every clip str
 python3 tests/integration/lifecycle.py
 python3 tests/integration/play_loop.py
 python3 tests/integration/keying.py [--shots DIR]
+python3 tests/integration/handover.py         # an update without interruption: two processes, every grain across the switch
 ```
 
 `playout.py` reads the written grains back and checks that a playlist's cut, a 10-frame mix and a dip land on the frame (no black, no repeated frame), from RAM and streamed. `keying.py` reads the MXL grains back with `build/player_grain_dump <domain> <flow id> <index|-N> <file>` (a lab tool built with the tests) and checks the alpha and key values.

@@ -157,6 +157,8 @@ struct Config {
     int sprite_max_px = 512;
     std::vector<OutputConfig> output_configs;
     std::vector<SettingOrigin> settings;  // every setting in README order
+    // Not a setting: a handover standby (LM_HANDOVER=standby) reads the library read only.
+    bool library_read_only = false;
 };
 
 // env > file > defaults. Throws Error on invalid values (caller exits 78).

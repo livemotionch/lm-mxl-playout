@@ -11,6 +11,7 @@
 #include "widgets.hpp"
 
 #include <mxl/time.h>
+#include <mxl_handover.hpp>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -20,6 +21,8 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <optional>
+#include <shared_mutex>
 #include <sstream>
 #include <thread>
 #include <unistd.h>
@@ -121,6 +124,23 @@ SourceDesc source_from_preset(const json& p) {
     return s;
 }
 
+// The handover's window (SPECIFICATION.md §7.3): from the freeze to the switch the old and the new
+// process each run the playout on their own; a freeze is refused while two clip changes could come
+// within it.
+constexpr double kHandoverHorizonS = 10;
+
+// What a process starts as: a standby when LM_HANDOVER=standby and another process writes the
+// first output's video flow; its library is then read only.
+mxl_handover::Start handover_start(Config& cfg) {
+    mxl_handover::logger() = [](bool warning, const std::string& m) { warning ? log_warn(m) : log_info(m); };
+    const auto& oc = cfg.output_configs.at(0);
+    const VideoFormat fmt = oc.format.empty() ? cfg.format : parse_format(oc.format).value_or(cfg.format);
+    const auto ids = derive_output_ids(node_id_from_seed(cfg.nmos_seed), 0, fmt, oc.audio_channels, oc.key_mode == KeyMode::V210a);
+    const auto start = mxl_handover::Handover::at_start(cfg.mxl_domain_dir, ids.video_flow.str());
+    cfg.library_read_only = start == mxl_handover::Start::standby;
+    return start;
+}
+
 struct Upload {
     std::string id;
     std::string name;
@@ -154,11 +174,49 @@ struct App::Impl {
     std::thread meter_thread;
     void shutdown_now();
 
+    // The handover (updates without interruption, mxl_handover.hpp): which grains this process
+    // writes, the freeze, whether it keeps the state. Control requests hold control_mu shared; the
+    // snapshot takes it alone, so none runs across the freeze.
+    std::unique_ptr<mxl_handover::Handover> handover;
+    std::shared_mutex control_mu;
+    std::thread handover_thread;
+    bool library_started = false;
+    struct HandoverFunction final : mxl_handover::Function {
+        Impl& app;
+        explicit HandoverFunction(Impl& a) : app(a) {}
+        std::string version() const override { return PLAYER_VERSION; }
+        std::uint64_t grain_index() const override {
+            const Rational gr = app.cfg.format.grain_rate();
+            mxlRational rate{gr.num, gr.den};
+            return mxlGetCurrentIndex(&rate) + static_cast<std::uint64_t>(std::max(0, app.cfg.write_ahead_grains));
+        }
+        std::pair<std::uint32_t, std::uint32_t> grain_rate() const override {
+            const Rational gr = app.cfg.format.grain_rate();
+            return {static_cast<std::uint32_t>(gr.num), static_cast<std::uint32_t>(gr.den)};
+        }
+        bool busy() const override { return !app.handover_busy().empty(); }
+        std::optional<std::string> snapshot(const std::function<void()>& freeze, mxl_handover::Busy& busy) override {
+            return app.handover_snapshot(freeze, busy);
+        }
+        mxl_handover::Loaded load(const std::string& snapshot) override { return app.handover_load(snapshot); }
+        void register_nmos() override {
+            app.nmos.start(app.cfg.nmos_registry_address, app.cfg.nmos_registry_port, app.cfg.nmos_query_address, app.cfg.nmos_query_port);
+        }
+    } function{*this};
+    std::string handover_busy() const;
+    std::optional<std::string> handover_snapshot(const std::function<void()>& freeze, mxl_handover::Busy& busy);
+    mxl_handover::Loaded handover_load(const std::string& text);
+    void handover_main();
+    // The handover's guard and requests, first thing of a request on either port. True: answered.
+    bool handover_request(const HttpRequest& req, HttpResponse& res, std::shared_lock<std::shared_mutex>& control);
+
     explicit Impl(Config c)
         : cfg(std::move(c)), library(cfg) {}
 
+    json state_doc();
     void save_state();
     void load_state();
+    void apply_state(const json& j);
     void refresh_nmos();
     json metrics() const;
     // PLAYER_GPU_FLOWS=auto and the GPU path can run (CUDA, the kernel, libmxl-gpu); why not.
@@ -185,8 +243,7 @@ Output* App::Impl::out(int index) {
     return outputs[static_cast<std::size_t>(index)].get();
 }
 
-void App::Impl::save_state() {
-    std::lock_guard state_lock(state_mu);
+json App::Impl::state_doc() {
     json arr = json::array();
     for (const auto& o : outputs) {
         auto st = o->status();
@@ -206,14 +263,18 @@ void App::Impl::save_state() {
                            {"cue_mode", st.contains("playout") ? st["playout"].value("cue_mode", "park") : "park"},
                            {"auto_take", st.contains("playout") && st["playout"].value("auto_take", false)}});
     }
+    std::lock_guard lock(lists_mu);
+    return json{{"outputs", arr}, {"presets", presets}, {"playlists", playlists}};
+}
+
+void App::Impl::save_state() {
+    // A handover standby, and a process that handed over, leave the state file to the one on air.
+    if (handover && !handover->owns_state()) return;
+    std::lock_guard state_lock(state_mu);
+    const json doc = state_doc();
     std::error_code ec;
     fs::create_directories(fs::path(cfg.state_path).parent_path(), ec);
     std::ofstream f(cfg.state_path);
-    json doc;
-    {
-        std::lock_guard lock(lists_mu);
-        doc = json{{"outputs", arr}, {"presets", presets}, {"playlists", playlists}};
-    }
     f << doc.dump(2);
 }
 
@@ -226,6 +287,10 @@ void App::Impl::load_state() {
     } catch (...) {
         return;
     }
+    apply_state(j);
+}
+
+void App::Impl::apply_state(const json& j) {
     {
         std::lock_guard lock(lists_mu);
         if (j.contains("presets") && j["presets"].is_array()) presets = j["presets"].get<std::vector<json>>();
@@ -256,6 +321,114 @@ void App::Impl::load_state() {
         if (o.contains("master_key")) outputs[i]->set_master(ids.key_sender.str(), o.at("master_key").get<bool>());
         ++i;
     }
+}
+
+std::string App::Impl::handover_busy() const {
+    for (const auto& o : outputs) {
+        auto why = o->handover_busy(kHandoverHorizonS);
+        if (!why.empty()) return why;
+    }
+    return "";
+}
+
+std::optional<std::string> App::Impl::handover_snapshot(const std::function<void()>& freeze, mxl_handover::Busy& busy) {
+    // No control request runs from here on (they hold control_mu shared); the writers keep ticking.
+    std::unique_lock control(control_mu);
+    if (auto why = handover_busy(); !why.empty()) {
+        busy.what = why;
+        return std::nullopt;
+    }
+    freeze();
+    json outs = json::array();
+    for (const auto& o : outputs) outs.push_back(o->handover_snapshot());
+    // The saved state (outputs' settings, presets, playlists) and what is on air beyond it.
+    return json{{"schema", 1}, {"version", PLAYER_VERSION}, {"format", cfg.format.name}, {"state", state_doc()}, {"outputs", outs}}.dump();
+}
+
+mxl_handover::Loaded App::Impl::handover_load(const std::string& text) {
+    mxl_handover::Loaded r;
+    json j;
+    try {
+        j = json::parse(text);
+    } catch (const std::exception& ex) {
+        r.error = std::string("the snapshot is not JSON: ") + ex.what();
+        return r;
+    }
+    if (!j.is_object() || j.value("schema", 0) != 1 || !j.contains("state") || !j.contains("outputs") || !j.at("outputs").is_array()) {
+        r.error = "not a snapshot of lm-mxl-playout (schema 1)";
+        return r;
+    }
+    if (j.value("format", "") != cfg.format.name) {
+        r.error = "the snapshot's format is " + j.value("format", "") + ", this process plays " + cfg.format.name;
+        return r;
+    }
+    // What the running process changed in the library since this one started (an upload, a
+    // conversion), then its state, then what is on air.
+    library.reload();
+    for (auto& o : outputs) o->library_changed();
+    apply_state(j.at("state"));
+    std::vector<bool> restored(outputs.size(), false);
+    for (const auto& oj : j.at("outputs")) {
+        const int i = oj.value("index", -1);
+        if (i < 0 || i >= static_cast<int>(outputs.size())) {
+            r.warnings.push_back("output " + std::to_string(i + 1) + " of the snapshot is not here");
+            continue;
+        }
+        std::string err;
+        if (!outputs[static_cast<std::size_t>(i)]->handover_restore(oj, err)) r.warnings.push_back(err + ": it starts black");
+        else restored[static_cast<std::size_t>(i)] = true;
+    }
+    for (std::size_t i = 0; i < outputs.size(); ++i)
+        if (!restored[i]) r.warnings.push_back("output " + std::to_string(i + 1) + " is new: it starts black");
+    refresh_nmos();
+    return r;
+}
+
+// Follows the handover: whether this process is warm (a standby), and whether it keeps the
+// state, the library and the output domain (on air) or leaves them to another process.
+void App::Impl::handover_main() {
+    bool owned = handover->owns_state();
+    bool warm = false;
+    while (!stop) {
+        const bool now_warm = handover->is_loaded() && std::all_of(outputs.begin(), outputs.end(), [](const auto& o) { return o->handover_warm(); });
+        if (now_warm != warm && handover->is_standby()) log_info(now_warm ? "handover: warm (every output draws from its own media in time)" : "handover: not warm");
+        warm = now_warm;
+        handover->set_ready(now_warm);
+        const bool owns = handover->owns_state();
+        if (owns != owned) {
+            owned = owns;
+            if (owns) {
+                // On air now (a standby that took over, or a handover aborted): the library and the
+                // state file are this process's again.
+                library.set_read_only(false);
+                library.reload();
+                for (auto& o : outputs) o->library_changed();
+                if (!library_started) library.start();
+                library_started = true;
+                save_state();
+                log_info("handover: on air; this process keeps the state, the library and the output domain");
+            } else {
+                library.set_read_only(true);
+                log_info("handover: handed over; leaving the state, the library and the output domain to the new process");
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+}
+
+bool App::Impl::handover_request(const HttpRequest& req, HttpResponse& res, std::shared_lock<std::shared_mutex>& control) {
+    const bool read = req.method == "GET" || req.method == "HEAD" || req.method == "OPTIONS";
+    if (!read && req.path.rfind(std::string(mxl_handover::api), 0) != 0) control = std::shared_lock(control_mu);
+    auto reply = [&](const mxl_handover::Response& r) {
+        res.status = r.status;
+        res.set_text(r.body);
+        if (r.retry_after) res.headers["Retry-After"] = "1";
+        return true;
+    };
+    if (auto r = mxl_handover::guard(*handover, req.method, req.path); r.handled) return reply(r);
+    const std::string body(req.body.begin(), req.body.end());
+    if (auto r = mxl_handover::handle(*handover, function, req.method, req.path, body); r.handled) return reply(r);
+    return false;
 }
 
 void App::Impl::refresh_nmos() {
@@ -538,6 +711,8 @@ void App::Impl::playout_action(Output& o, const json& b, HttpResponse& res) {
 }
 
 void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
+    std::shared_lock<std::shared_mutex> control;
+    if (handover_request(req, res, control)) return;
     if (widget_path(req.path)) {
         // The widget page is the UI's index.html; main.js mounts the widget for /widget/ paths.
         std::ifstream in(fs::path(web_root) / "index.html", std::ios::binary);
@@ -1124,7 +1299,11 @@ void App::Impl::handle(const HttpRequest& req, HttpResponse& res) {
     text(json{{"error", "not found"}}, 404);
 }
 
-App::App(Config cfg) : impl_(new Impl(std::move(cfg))) {
+App::App(Config cfg) {
+    // Before the output flows open: a standby when another process writes them.
+    const auto start = handover_start(cfg);
+    impl_ = new Impl(std::move(cfg));
+    impl_->handover = std::make_unique<mxl_handover::Handover>(start);
     impl_->node = node_id_from_seed(impl_->cfg.nmos_seed);
     impl_->domain_id = impl_->cfg.mxl_domain_id.empty() ? domain_id_from_seed(impl_->cfg.nmos_seed).str() : impl_->cfg.mxl_domain_id;
     if (impl_->cfg.font_dir.empty()) {
@@ -1141,6 +1320,7 @@ App::App(Config cfg) : impl_(new Impl(std::move(cfg))) {
                                           impl_->node, impl_->cfg.font_dir, impl_->cfg.ram_clip_max_s,
                                           impl_->cfg.preroll_frames, impl_->cfg.write_ahead_grains);
         o->on_change = [this] { impl_->save_state(); };
+        o->set_handover(impl_->handover.get(), impl_->cfg.format.grain_rate());
         impl_->outputs.push_back(std::move(o));
     }
     impl_->load_state();
@@ -1148,15 +1328,32 @@ App::App(Config cfg) : impl_(new Impl(std::move(cfg))) {
     impl_->library.on_change = [this] {
         for (auto& o : impl_->outputs) o->library_changed();
     };
-    impl_->library.start();
+    // A standby leaves conversions and measurements to the process on air until it takes over.
+    if (!impl_->handover->is_standby()) {
+        impl_->library.start();
+        impl_->library_started = true;
+    }
     impl_->nmos.on_master = [this](const std::string& id, bool en) {
         for (auto& o : impl_->outputs) o->set_master(id, en);
         impl_->save_state();  // the enable flags come back after a restart
     };
     impl_->refresh_nmos();
-    impl_->nmos.start(impl_->cfg.nmos_registry_address, impl_->cfg.nmos_registry_port, impl_->cfg.nmos_query_address,
-                      impl_->cfg.nmos_query_port);
-    impl_->nmos_http.start(impl_->cfg.nmos_port, [this](const HttpRequest& rq, HttpResponse& rs) { impl_->nmos.handle(rq, rs); });
+    // A standby registers when it took over (POST /api/v1/handover/register): the ids are the
+    // running process's until then.
+    if (!impl_->handover->is_standby())
+        impl_->nmos.start(impl_->cfg.nmos_registry_address, impl_->cfg.nmos_registry_port, impl_->cfg.nmos_query_address,
+                          impl_->cfg.nmos_query_port);
+    impl_->nmos_http.start(impl_->cfg.nmos_port, [this](const HttpRequest& rq, HttpResponse& rs) {
+        std::shared_lock<std::shared_mutex> control;  // IS-05 activations are control too
+        if (rq.method != "GET" && rq.method != "HEAD" && rq.method != "OPTIONS") control = std::shared_lock(impl_->control_mu);
+        if (mxl_handover::guard(*impl_->handover, rq.method, rq.path).handled) {
+            rs.status = 503;
+            rs.headers["Retry-After"] = "1";
+            rs.set_text(json{{"code", 503}, {"error", impl_->handover->refuses_control() ? impl_->handover->refuses_control() : "handover"}, {"debug", nullptr}}.dump());
+            return;
+        }
+        impl_->nmos.handle(rq, rs);
+    });
     impl_->web.start(impl_->cfg.web_port, [this](const HttpRequest& rq, HttpResponse& rs) { impl_->handle(rq, rs); });
     impl_->meter_thread = std::thread([this] {
         while (!impl_->stop) {
@@ -1172,7 +1369,9 @@ App::App(Config cfg) : impl_(new Impl(std::move(cfg))) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
     });
-    log_info("web :" + std::to_string(impl_->cfg.web_port) + " nmos :" + std::to_string(impl_->cfg.nmos_port));
+    impl_->handover_thread = std::thread([this] { impl_->handover_main(); });
+    log_info("web :" + std::to_string(impl_->cfg.web_port) + " nmos :" + std::to_string(impl_->cfg.nmos_port) +
+             (impl_->handover->is_standby() ? " (handover standby)" : ""));
 }
 
 void App::Impl::shutdown_now() {
@@ -1185,14 +1384,20 @@ void App::Impl::shutdown_now() {
     stop = true;
     stop_children();
     if (meter_thread.joinable()) meter_thread.join();
+    if (handover_thread.joinable()) handover_thread.join();
     web.stop();
     nmos_http.stop();
     library.stop();
-    library.purge_uploads();
+    // A standby, and a process that handed over, leave the uploads, the state file and the output
+    // domain to the process on air, and deregister only what they registered.
+    const bool owns = handover->owns_state();
+    if (owns) library.purge_uploads();
     for (auto& o : outputs) o->join();
-    save_state();
-    nmos.deregister();
-    const bool cleanup = cfg.mxl_cleanup_on_exit;
+    if (owns) save_state();
+    else log_info("handover: leaving the state and the output domain to the process on air");
+    if (handover->is_registered()) nmos.deregister();
+    else nmos.stop();
+    const bool cleanup = cfg.mxl_cleanup_on_exit && owns;
     mxl.close();
     if (cleanup) mxl.remove_own_domain();
 }

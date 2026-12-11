@@ -65,6 +65,13 @@ public:
 
     void start();
     void stop();
+    // Read only (the handover, SPECIFICATION.md §7.3): a standby, or a process that handed over, reads
+    // the library another process keeps. index.json and item.json are not written, no conversion
+    // is queued, and start() is the owner's. reload() reads index.json again (what the other
+    // process changed since).
+    void set_read_only(bool on) { read_only_ = on; }
+    bool read_only() const { return read_only_.load(); }
+    void reload();
 
     std::vector<LibraryItem> list() const;
     LibraryItem get(const std::string& id) const;
@@ -141,6 +148,7 @@ private:
     std::thread watcher_;
     std::thread measurer_;
     std::atomic<bool> stop_{false};
+    std::atomic<bool> read_only_{false};
     std::uint64_t bytes_ = 0;
     std::uint64_t job_serial_ = 0;
     struct RamBudget {

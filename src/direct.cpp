@@ -435,6 +435,25 @@ struct DirectReader::Impl {
         av_frame_free(&f);
     }
 
+    // A new audio decoder in place of a flush: the AAC decoder keeps the state of its noise
+    // generator (PNS) over a flush, so the sound after a seek depended on everything decoded
+    // before it. Fresh, a loop's sound is the same in every pass and in every process (2.4.0).
+    void renew_audio_decoder() {
+        AVStream* as = in->streams[aindex];
+        const AVCodec* ac = avcodec_find_decoder(as->codecpar->codec_id);
+        AVCodecContext* c = ac ? avcodec_alloc_context3(ac) : nullptr;
+        if (c && avcodec_parameters_to_context(c, as->codecpar) >= 0) {
+            c->pkt_timebase = as->time_base;
+            if (avcodec_open2(c, ac, nullptr) >= 0 && c->sample_fmt == adec->sample_fmt && c->sample_rate == adec->sample_rate) {
+                avcodec_free_context(&adec);
+                adec = c;
+                return;
+            }
+        }
+        if (c) avcodec_free_context(&c);
+        avcodec_flush_buffers(adec);
+    }
+
     void seek(std::int64_t k) {
         const int index = vindex >= 0 ? vindex : aindex;
         if (index >= 0) {
@@ -445,7 +464,7 @@ struct DirectReader::Impl {
             if (vindex >= 0) skip_before = ts - av_rescale_q(1, av_inv_q(out_rate()), s->time_base);
         }
         if (vdec) avcodec_flush_buffers(vdec);
-        if (adec) avcodec_flush_buffers(adec);
+        if (adec) renew_audio_decoder();
         if (swr) swr_init(swr);
         if (graph) avfilter_graph_free(&graph);
         for (auto* p : pending) av_packet_free(&p);

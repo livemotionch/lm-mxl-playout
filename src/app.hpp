@@ -13,7 +13,7 @@ public:
 
 private:
     struct Impl;
-    Impl* impl_;
+    Impl* impl_ = nullptr;
 };
 
 }  // namespace mtp
